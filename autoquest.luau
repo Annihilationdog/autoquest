@@ -21,7 +21,7 @@ env.AutoQuestSkips = env.AutoQuestSkips or {}
 local S = {
 	alive = true, running = false, working = false, replan = false,
 	status = "ready", plan = {}, quests = {}, log = {},
-	trips = 0, turnedIn = {}, dispensed = {}, bought = {}, hatched = 0, kills = 0, used = 0, honey = 0, active = 0, skips = env.AutoQuestSkips,
+	trips = 0, stickers = 0, turnedIn = {}, dispensed = {}, bought = {}, hatched = 0, kills = 0, used = 0, honey = 0, active = 0, skips = env.AutoQuestSkips,
 }
 env.AutoQuest = S
 
@@ -30,6 +30,7 @@ local FILE = "autoquest_settings.json"
 local BEHAVIOUR = { -- what the script does. Every switch starts off.
 	farm = false, turnIn = false, acceptNew = false, dispensers = false, tokens = false,
 	buyGear = false, buyEggs = false, hatch = false, hatchSpecial = false, feed = false, questItems = false,
+	chase = false, lookAhead = false, stickers = false,
 	mobs = {}, items = {}, off = {},
 	mode = "most", field = "", bag = 100, retreat = 40, itemEvery = 60, itemKeep = 0,
 }
@@ -161,25 +162,82 @@ local function passed(index) -- hide everything before waypoint `index`
 end
 
 ---------------------------------------------------------------- walking
--- Walk straight to a point. Returns false on timeout or when plans change.
+-- Walk straight to a point. Returns false when stuck, on timeout or when plans change.
 local function step(pos, tol, timeout, tick)
 	local h, r = body()
 	if not h then return false end
 	h:MoveTo(pos)
 	local t0 = os.clock()
+	local last, moved = r.Position, t0
 	while S.running and not S.replan and os.clock() - t0 < timeout do
 		if h.Health <= 0 or not r.Parent then return false end
 		if flat(r.Position, pos) <= tol then return true end
 		if tick and tick() then return true end
+		if (r.Position - last).Magnitude > 1 then
+			last, moved = r.Position, os.clock()
+		elseif os.clock() - moved > 0.8 then
+			return false
+		end
 		task.wait()
 	end
 	return false
 end
 
+-- What is underfoot at a position. Lava is a solid floor in this game, so the path finder has to be told to stay off it.
+local function ground(pos, depth)
+	local params = RaycastParams.new()
+	params.FilterType, params.RespectCanCollide = Enum.RaycastFilterType.Exclude, true
+	params.FilterDescendantsInstances = { lp.Character, line, workspace.Monsters }
+	return workspace:Raycast(pos + Vector3.new(0, 3, 0), Vector3.new(0, -(depth or 40), 0), params), params
+end
+local function isLava(pos)
+	local hit = ground(pos)
+	return hit ~= nil and hit.Instance.Name == "Lava"
+end
+local function lavaNear(pos)
+	for a = 0, 315, 45 do
+		if isLava(pos + Vector3.new(math.cos(math.rad(a)) * 5, 0, math.sin(math.rad(a)) * 5)) then return true end
+	end
+	return false
+end
+
 local function makePath(from, to)
-	local p = PFS:CreatePath({ AgentRadius = 2.5, AgentHeight = 5, AgentCanJump = true, WaypointSpacing = 6 })
+	local p = PFS:CreatePath({
+		AgentRadius = 2.5, AgentHeight = 5, AgentCanJump = true, WaypointSpacing = 6,
+		Costs = not isLava(from) and { Neon = math.huge } or nil, -- lava is Neon. Already in it: any way out will do
+	})
 	local ok = pcall(p.ComputeAsync, p, from, to)
 	return ok and p.Status == Enum.PathStatus.Success and p:GetWaypoints() or nil
+end
+
+-- Can we walk from a to b in a straight line: nothing in the way, and safe level ground all along
+local function clear(a, b)
+	local way, len = b - a, flat(a, b)
+	if len < 0.1 or math.abs(way.Y) > len * 0.5 then return false end
+	local _, params = ground(a)
+	if workspace:Spherecast(a + Vector3.new(0, 3, 0), 1.9, way, params) then return false end
+	local side = Vector3.new(-way.Z, 0, way.X).Unit * 1.5
+	for d = 3, len, 3 do
+		local at = a + way * (d / len)
+		for _, off in ipairs({ side, -side }) do
+			local hit = ground(at + off, 6)
+			if not hit or hit.Instance.Name == "Lava" or math.abs(hit.Position.Y - at.Y) > 1.6 then return false end
+		end
+	end
+	return true
+end
+
+-- Cut the zigzags out of a path. Jumps and climbs stay as they are.
+local function straighten(points)
+	local out, i = { points[1] }, 1
+	local function walks(k) return points[k] and points[k].Action == Enum.PathWaypointAction.Walk end
+	while i < #points do
+		local j = i + 1
+		while walks(j) and walks(j + 1) and j - i < 8 and clear(points[i].Position, points[j + 1].Position) do j += 1 end
+		table.insert(out, points[j])
+		i = j
+	end
+	return out
 end
 
 -- Last index of a near-vertical run of waypoints starting at i, or nil.
@@ -242,12 +300,14 @@ end
 -- Pathfind to a position, recomputing when stuck. Ends early, as a success, when enough() says so.
 local function walkTo(pos, tol, enough)
 	local function there(r) return flat(r.Position, pos) <= tol and math.abs(r.Position.Y - pos.Y) < 12 end
-	for try = 1, 6 do
+	local blocked = 0
+	for try = 1, 10 do
 		local h, r = body()
 		if not h or S.replan then return false end
 		if there(r) then return true end
 		local points = makePath(r.Position, pos)
 		if points then
+			points = straighten(points)
 			local spots = {}
 			for k, w in ipairs(points) do spots[k] = w.Position end
 			drawPath(spots)
@@ -263,24 +323,45 @@ local function walkTo(pos, tol, enough)
 					break
 				else
 					if points[i].Action == Enum.PathWaypointAction.Jump then h.Jump = true end
-					local reached = step(points[i].Position, 3, 2.5, enough)
+					-- Take off right at the edge when the next jump is over lava
+					local after = points[i + 1]
+					local edge = after and after.Action == Enum.PathWaypointAction.Jump and lavaNear(points[i].Position)
+					local _, me = body()
+					local far = me and flat(me.Position, points[i].Position) or 0
+					local reached = step(points[i].Position, edge and 1 or 3, 2 + far / 10, enough)
 					if enough and enough() then return true end
 					if not reached then
-						if h:GetState() ~= Enum.HumanoidStateType.Climbing then h.Jump = true end
+						local _, at = body()
+						if at and h:GetState() ~= Enum.HumanoidStateType.Climbing and not lavaNear(at.Position) then
+							h.Jump = true
+							-- Still stuck after a hop: step aside before trying again
+							if try % 2 == 0 then
+								local a = math.random() * 2 * math.pi
+								step(at.Position + Vector3.new(math.cos(a) * 6, 0, math.sin(a) * 6), 1.5, 0.6)
+							end
+						end
 						break
 					end
 					i += 1
 				end
 			end
-		elseif try >= 3 then
+		elseif blocked >= 2 then
 			return false
 		else
-			h.Jump = true
-			task.wait(0.7)
+			blocked += 1
+			if not lavaNear(r.Position) then h.Jump = true end
+			task.wait(0.5)
 		end
 	end
 	local _, r = body()
 	return r ~= nil and there(r)
+end
+
+-- Same, but something that can't be reached is left alone for a while
+local function goTo(pos, tol, name, seconds, why)
+	if walkTo(pos, tol) then return true end
+	if S.running and not S.replan then skip(name, why or "could not reach it", seconds or 1800) end
+	return false
 end
 
 ---------------------------------------------------------------- quests and planning
@@ -312,6 +393,18 @@ local function readQuests()
 	return out
 end
 
+-- Every unfinished task of quests that are not switched off: for quest, task, have, need, index in todo(quests)
+local function todo(quests)
+	return coroutine.wrap(function()
+		for _, q in ipairs(quests) do
+			for i, t in ipairs(cfg.off[q.name] and {} or q.tasks) do
+				local p = q.progress[i]
+				if p and p[1] < 1 then coroutine.yield(q, t, tonumber(p[2]) or 0, tonumber(p[3]) or 1, i) end
+			end
+		end
+	end)
+end
+
 local function zoneNumber(zone, name)
 	local v = zone:FindFirstChild(name)
 	return v and tonumber(v.Value) or 0
@@ -326,39 +419,137 @@ local function fields()
 	return out
 end
 
--- Sum over unfinished tasks of the share of the remainder that one bag would finish.
-local function scoreField(zone, quests)
-	local total, helps = 0, 0
-	local colours = zoneNumber(zone, "Red") + zoneNumber(zone, "Blue") + zoneNumber(zone, "White")
-	for _, q in ipairs(quests) do
-		for i, t in ipairs(q.tasks) do
-			local p = q.progress[i]
-			if p and p[1] < 1 then
-				local left = math.max(1, (tonumber(p[3]) or 1) - (tonumber(p[2]) or 0))
-				local gain = 0
-				if t.Type == "Collect Pollen" and (not t.Zone or t.Zone == zone.Name) then
-					gain = capacity()
-					if t.Color then gain = gain * zoneNumber(zone, t.Color) / math.max(colours, 0.01) end
-				elseif t.Type == "Collect Tokens" and t.Tag == "In " .. zone.Name then
-					gain = TOKENS_PER_TRIP
-				elseif t.Type == "Collect Items" then
-					local treat = zone:FindFirstChild("PrimaryTreat")
-					if treat and treat.Value == t.Item then gain = 1 end
-				end
-				if gain > 0 then
-					total += math.min(1, gain / left)
-					helps += 1
-				end
+-- Looking ahead: which items quests want, which quests pay them out, and what later quests will ask for
+local X = { soon = {}, soonAt = -1e9, short = {}, areas = {} }
+S.X = X
+X.NPCs = require(RS.NPCs)
+X.prizes = require(RS.Utils.BrownBearPrizes)
+X.petals = require(RS.PetalTypes)
+X.POOL = "Brown Bear 2" -- Brown Bear's repeat quests, with a prize every fifth one
+X.SAVE = { ["Have Items"] = true, ["Use Items"] = true, ["Donate To Wind Shrine"] = true, ["Obtain To Give"] = true }
+
+-- Items that unfinished "Collect ..." tasks still want: name -> { have, need }
+function X.wanted(quests)
+	local out = {}
+	for _, t, have, need in todo(quests) do
+		if t.Type == "Collect Items" and t.Item and not t.Source then out[t.Item] = { have = have, need = need } end
+	end
+	return out
+end
+
+-- Brown Bear's next prize that has this item: how many quests away, and how many you get
+function X.bearPrize(item)
+	local done = Stats:Get().Totals.QuestPoolCounts[X.POOL] or 0
+	for n = done + 1, done + 15 do
+		local prize = X.prizes[n]
+		if prize and prize.Type == item then return n - done, prize.Amount or 1 end
+	end
+end
+
+function X.rewardAmount(def, item)
+	for _, r in ipairs(type(def.Rewards) == "table" and def.Rewards or {}) do
+		if r.Type == item then return tonumber(r.Amount) or 1 end
+	end
+end
+
+-- Quests that pay out something another quest is waiting for go first
+function X.weight(q, wanted)
+	if not cfg.chase then return 1 end
+	local def = Quests:Get(q.name)
+	for item in pairs(wanted) do
+		if X.rewardAmount(def, item) or def.Pool == X.POOL and X.bearPrize(item) then return 5 end
+	end
+	return 1
+end
+
+-- The next quests of every bear, and what they need. Refreshed every 20 seconds.
+function X.upcoming()
+	if os.clock() - X.soonAt < 20 then return X.soon end
+	local stats, now, active, out, index = Stats:Get(), workspace:GetServerTimeNow(), {}, {}, {}
+	for _, a in ipairs(stats.Quests.Active) do active[a.Name] = true end
+	local function note(kind, item, amount, title, npc)
+		local key = kind .. "/" .. item
+		if not index[key] then
+			index[key] = { kind = kind, item = item, amount = 0, title = title, npc = npc }
+			table.insert(out, index[key])
+		end
+		index[key].amount += amount
+	end
+	local function read(event, npc, timed)
+		local name = event.Quest
+		if type(name) ~= "string" or active[name] or Quests:FlaggedComplete(name, stats) then return false end
+		local def = Quests:Get(name)
+		local ends = def and def.Expiration
+		if not def or type(ends) == "number" and ends <= now or timed and type(ends) ~= "number" then return false end
+		local title = type(def.DisplayName) == "string" and def.DisplayName or name
+		for _, t in ipairs(def.Tasks) do
+			local pack = t.Type == "Obtain To Give" and t.Pack
+			local item = pack and pack.Type or t.Type == "Feed Treats" and "Treat" or t.Type == "Use Gumdrops" and "Gumdrops" or t.Item
+			local amount = tonumber(pack and pack.Amount or t.Amount) or 1
+			if pack and pack.Category == "Sticker" then
+				local names = type(item) == "table" and item or { tostring(item) }
+				note("sticker", table.concat(names, ", ", 1, math.min(2, #names)) .. (#names > 2 and " +" .. #names - 2 or ""), 1, title, npc)
+			elseif type(item) == "string" and t.Type == "Collect Items" then
+				note("later", item, amount, title, npc)
+			elseif type(item) == "string" and (X.SAVE[t.Type] or t.Type == "Feed Treats" or t.Type == "Use Gumdrops") then
+				note("save", item, amount, title, npc)
+			end
+		end
+		return true
+	end
+	for _, model in ipairs(workspace.NPCs:GetChildren()) do
+		local npc = X.NPCs.Get(model.Name)
+		if npc then
+			for _, event in ipairs(npc.OverrideEvents) do read(event, model.Name, true) end
+			local found = 0
+			for i = tonumber((X.NPCs.GetEventPhase(model.Name, stats))) or 1, #npc.Events do
+				if read(npc.Events[i], model.Name) then found += 1 end
+				if found >= 3 then break end
 			end
 		end
 	end
+	X.soon, X.soonAt = out, os.clock()
+	return out
+end
+
+-- How many of an item to hold on to for quests that are not here yet
+function X.reserve(name)
+	if not cfg.lookAhead then return 0 end
+	for _, e in ipairs(X.upcoming()) do if e.kind == "save" and e.item == name then return e.amount end end
+	return 0
+end
+
+-- Sum over unfinished tasks of the share of the remainder that one bag would finish.
+local function scoreField(zone, quests)
+	local wanted, weight = X.wanted(S.quests), {}
+	local total, helps = 0, 0
+	local colours = zoneNumber(zone, "Red") + zoneNumber(zone, "Blue") + zoneNumber(zone, "White")
+	local treat = zone:FindFirstChild("PrimaryTreat")
+	for q, t, have, need in todo(quests) do
+		local gain = 0
+		if t.Type == "Collect Pollen" and (not t.Zone or t.Zone == zone.Name) then
+			gain = capacity() * (t.Color and zoneNumber(zone, t.Color) / math.max(colours, 0.01) or 1)
+		elseif t.Type == "Collect Tokens" and t.Tag == "In " .. zone.Name then
+			gain = TOKENS_PER_TRIP
+		elseif t.Type == "Collect Items" and treat and treat.Value == t.Item then
+			gain = 1
+		end
+		if gain > 0 then
+			weight[q] = weight[q] or X.weight(q, wanted)
+			total += math.min(1, gain / math.max(1, need - have)) * weight[q]
+			helps += 1
+		end
+	end
+	-- A small nudge towards fields that drop something a later quest will need
+	if treat and cfg.lookAhead and cfg.mode == "most" and (Stats:Get().Eggs[treat.Value] or 0) < X.reserve(treat.Value) then total += 0.1 end
+	if treat and X.short[treat.Value] and cfg.mode == "most" then total += 0.1 end -- same for the next upgrade
 	return total, helps
 end
 
 local function bestField(quests, from)
 	local list = {}
 	for _, zone in fields() do
-		if not skipped(zone.Name) then
+		if not skipped(zone.Name) and not X.guarded(zone) then
 			local score, helps = scoreField(zone, quests)
 			if score > 0 then table.insert(list, { zone = zone, score = score, helps = helps }) end
 		end
@@ -371,8 +562,9 @@ local function bestField(quests, from)
 end
 
 local function pickField(quests, from)
-	if cfg.field ~= "" then
-		local zone = workspace.FlowerZones:FindFirstChild(cfg.field)
+	local chosen = workspace.FlowerZones:FindFirstChild(cfg.field)
+	if cfg.field ~= "" and not (chosen and X.guarded(chosen)) then
+		local zone = chosen
 		if zone and not skipped(cfg.field) and makePath(from, zone.Position + Vector3.new(0, 4, 0)) then
 			local _, helps = scoreField(zone, quests)
 			return zone, helps
@@ -386,7 +578,12 @@ local function pickField(quests, from)
 		if not q.done and not cfg.off[q.name] then table.insert(wanted, q) end
 	end
 	if cfg.mode == "one" then
-		table.sort(wanted, function(a, b) return a.pct > b.pct end)
+		local items = X.wanted(quests)
+		table.sort(wanted, function(a, b)
+			local x, y = X.weight(a, items), X.weight(b, items)
+			if x ~= y then return x > y end
+			return a.pct > b.pct
+		end)
 		for _, q in ipairs(wanted) do
 			local zone, helps = bestField({ q }, from)
 			if zone then return zone, helps, q.title end
@@ -438,8 +635,8 @@ local lastUse = {}
 local function itemCount(name) return Stats:Get().Eggs[name] or 0 end
 
 -- How many can be spent, after "Always keep" and quests that want you to hold on to some
-local function spare(name)
-	local keep = cfg.itemKeep
+local function spare(name, forQuest)
+	local keep = math.max(cfg.itemKeep, forQuest and 0 or X.reserve(name))
 	for _, q in ipairs(S.quests) do
 		for _, t in ipairs(q.tasks) do
 			if t.Type == "Have Items" and t.Item == name then keep = math.max(keep, tonumber(t.Amount) or 0) end
@@ -448,9 +645,9 @@ local function spare(name)
 	return math.max(0, itemCount(name) - keep)
 end
 
-local function useItem(name)
+local function useItem(name, forQuest)
 	local active = Actives.Get(name)
-	if not active or spare(name) < 1 or not active:CanActivate() then return false end
+	if not active or spare(name, forQuest) < 1 or not active:CanActivate() then return false end
 	active:ClientActivate()
 	lastUse[name] = os.clock()
 	S.used += 1
@@ -477,6 +674,17 @@ local function useBagItems(home)
 		task.wait(3)
 	end
 	return false
+end
+
+-- Closest thing in a list of { key, pos } that can be walked to. Ones that can't are left alone for a while.
+local function closest(list, from, place, why, seconds)
+	for _, e in ipairs(list) do e.dist = (e.pos - from).Magnitude end
+	table.sort(list, function(a, b) return a.dist < b.dist end)
+	for _, e in ipairs(list) do
+		e.spot = place(e)
+		if e.spot and makePath(from, e.spot) then return e end
+		skip(e.key, why or "no walkable path", seconds or 1800)
+	end
 end
 
 ---------------------------------------------------------------- mobs
@@ -563,7 +771,7 @@ end
 
 local function mobInfo(sp)
 	local kind, level = sp:FindFirstChild("MonsterType"), sp:FindFirstChild("MonsterLevel")
-	return { sp = sp, kind = kind and kind.Value or "", level = level and level:IsA("ValueBase") and level.Value or 1 }
+	return { sp = sp, key = "mob " .. sp.Name, pos = sp.Position, kind = kind and kind.Value or "", level = level and level:IsA("ValueBase") and level.Value or 1 }
 end
 
 -- Seconds until a mob is back, 0 when it is up
@@ -585,24 +793,50 @@ local function groupOf(sp)
 	return group
 end
 S.matchUp, S.groupOf = matchUp, groupOf
+
+-- Name of a mob that is up in this field and would beat us, or nil when it is safe
+function X.guarded(zone)
+	local group = {}
+	for _, sp in workspace.MonsterSpawners:GetChildren() do
+		local mob = mobInfo(sp)
+		if X.areas[sp] == nil then
+			local t, common = sp:FindFirstChild("Territory"), false
+			for _, m in ipairs(MOBS) do common = common or m[1] == mob.kind end
+			-- Cave bosses have their own room, so those only count when their territory is a field
+			X.areas[sp] = (common or t and t.Value and t.Value:IsDescendantOf(workspace.FlowerZones)) and arenaOf(sp) or false
+		end
+		if X.areas[sp] == zone and respawnIn(sp) <= 3 then table.insert(group, mob) end
+	end
+	return #group > 0 and not strongEnough(group) and group[1].kind or nil
+end
+
+function X.zoneAt(pos)
+	for _, zone in fields() do if inZone(zone, pos, 0) then return zone end end
+end
+
+-- Why we should leave right now, or nil. Mobs we would beat are no reason to stop.
+function X.threat(zone)
+	local h, r = body()
+	if not h then return "not alive" end
+	if h.Health < h.MaxHealth * cfg.retreat / 100 then return "low health" end
+	local foes = {}
+	for _, f in ipairs(chasers()) do if flat(f.root.Position, r.Position) < 60 then table.insert(foes, f) end end
+	if #foes > 0 and not strongEnough(foes) then return "a stronger " .. foes[1].kind .. " is after me" end
+	local mob = zone and X.guarded(zone)
+	return mob and "the " .. mob .. " there is stronger than me" or nil
+end
 local function readySpawner()
 	local h, r = body()
 	if not r or h.Health < h.MaxHealth * 0.8 then return end -- heal up first
 	local list = {}
 	for _, sp in workspace.MonsterSpawners:GetChildren() do
 		local mob = mobInfo(sp)
-		if cfg.mobs[mob.kind] and not skipped("mob " .. sp.Name) and respawnIn(sp) == 0 and strongEnough(groupOf(sp)) then
-			mob.dist = (sp.Position - r.Position).Magnitude
-			table.insert(list, mob)
-		end
+		if cfg.mobs[mob.kind] and not skipped(mob.key) and respawnIn(sp) == 0 and strongEnough(groupOf(sp)) then table.insert(list, mob) end
 	end
-	table.sort(list, function(a, b) return a.dist < b.dist end)
-	for _, e in ipairs(list) do
+	return closest(list, r.Position, function(e)
 		e.arena = arenaOf(e.sp)
-		e.spot = e.arena and closestIn(e.arena, e.sp.Position, 16)
-		if e.spot and makePath(r.Position, e.spot + Vector3.new(0, 2, 0)) then return e end
-		skip("mob " .. e.sp.Name, "no walkable path", 1800)
-	end
+		return e.arena and closestIn(e.arena, e.pos, 16) + Vector3.new(0, 2, 0)
+	end)
 end
 
 -- Circle whatever is chasing us, just outside its reach, while the bees attack it.
@@ -647,7 +881,8 @@ local function fight(arena, patience)
 			end
 			h:MoveTo(Vector3.new(goal.X, r.Position.Y, goal.Z))
 			if dist < reach + 2 and os.clock() - lastJump > 0.8 then h.Jump, lastJump = true, os.clock() end
-		end		task.wait(0.05)
+		end
+		task.wait(0.05)
 	end
 	return "stopped"
 end
@@ -674,8 +909,8 @@ local function hunt(home, mob)
 		end
 		return false
 	end
-	if not walkTo(mob.spot + Vector3.new(0, 2, 0), 8, noticed) then
-		if S.running and not S.replan then skip("mob " .. mob.sp.Name, "could not reach it", 900) end
+	if not walkTo(mob.spot, 8, noticed) then
+		if S.running and not S.replan then skip(mob.key, "could not reach it", 900) end
 		return
 	end
 	say("fighting " .. mob.kind)
@@ -685,25 +920,217 @@ local function hunt(home, mob)
 		say("beat a " .. mob.kind)
 		loot(45, 12)
 	elseif result == "hurt" or result == "slow" then
-		skip("mob " .. mob.sp.Name, "won last time", 600)
+		skip(mob.key, "won last time", 600)
 	elseif result == "none" or result == "clear" then
-		skip("mob " .. mob.sp.Name, "did not show up", 300)
+		skip(mob.key, "did not show up", 300)
 	end
 	if result == "hurt" then recover(home) end
+end
+
+---------------------------------------------------------------- blooms and stickers
+local function spotKey(kind, pos) return ("%s %d %d"):format(kind, pos.X // 4, pos.Z // 4) end
+
+-- Colours of petals that unfinished tasks want ("Any" for all), or nil when no quest needs blooms
+function X.petalNeed()
+	local need
+	for _, t in todo(S.quests) do
+		local tag = type(t.Tag) == "table" and t.Tag or {}
+		if tag[1] == "Petals" and tag[2] == "Caught" or tag[1] == "Blooms" then
+			need = need or {}
+			need[tag[1] == "Petals" and X.petals[tag[3]] and tag[3] or "Any"] = true
+		end
+	end
+	return need
+end
+
+-- A bloom's countdown in seconds, and how much it still takes to pop it
+function X.bloomState(plant)
+	local timer, score = plant:FindFirstChild("TimeLabel", true), plant:FindFirstChild("StatsLabel", true)
+	local have, need = (score and score.Text or ""):gsub(",", ""):match("(%d+) / (%d+)")
+	return tonumber(timer and timer.Text) or 0, (tonumber(need) or math.huge) - (tonumber(have) or 0)
+end
+X.popRate = 15 -- progress a second, corrected after every bloom
+
+function X.nextBloom()
+	local need = cfg.chase and X.petalNeed()
+	local plants = workspace:FindFirstChild("Happenings") and workspace.Happenings:FindFirstChild("PoppablePlants")
+	local _, r = body()
+	if not need or not plants or not r then return end
+	local list = {}
+	for _, plant in ipairs(plants:GetChildren()) do
+		local core = plant:FindFirstChild("CorePart") or plant.PrimaryPart
+		local helps = need.Any
+		for _, petal in ipairs(helps and {} or plant:GetChildren()) do
+			for colour in pairs(need) do
+				if petal.Name == "Petal" and petal.Color == X.petals[colour].Color then helps = true end
+			end
+		end
+		local key = core and helps and core.Size.X > 0.3 and spotKey("bloom", core.Position)
+		local zone = key and X.zoneAt(core.Position)
+		-- Only ones we can get to and finish before they are gone
+		local left, need = X.bloomState(plant)
+		local h = body()
+		local walk = key and (core.Position - r.Position).Magnitude * 1.3 / math.max(16, h and h.WalkSpeed or 16) or 0
+		if key and walk + need / X.popRate < left and not skipped(key) and not (zone and X.guarded(zone)) then table.insert(list, { key = key, pos = core.Position, plant = plant }) end
+	end
+	return closest(list, r.Position, function(e) return e.pos + Vector3.new(0, 2, 0) end, nil, 300)
+end
+
+-- Still there? Blooms that run out of time shrink away before the game removes them.
+function X.blooming(bloom)
+	local core = bloom.plant.Parent and bloom.plant.Parent.Name == "PoppablePlants" and bloom.plant:FindFirstChild("CorePart")
+	if not core then return false end
+	bloom.size = math.max(bloom.size or 0, core.Size.X)
+	return core.Size.X > bloom.size * 0.5
+end
+
+-- Swing at the bloom and stand under the petals as they float down
+function X.popBloom(bloom)
+	say("going to a bloom for its petals")
+	local function vanished() return not X.blooming(bloom) end
+	if not walkTo(bloom.spot, 7, vanished) then
+		if S.running and not S.replan then skip(bloom.key, "could not reach it", 300) end
+		return
+	end
+	if vanished() then say("that bloom is gone") return end
+	say("popping a bloom")
+	local zone, label = X.zoneAt(bloom.pos), bloom.plant:FindFirstChild("StatsLabel", true)
+	local t0, turn, gone, petal, why = os.clock(), 0, nil, nil, nil
+	local text, gained, looked = "", t0, 0
+	local _, first = X.bloomState(bloom.plant)
+	local least = first
+	local function swing() Collect.Run() return bagFull() end
+	while S.running and not S.replan and not bagFull() and os.clock() - t0 < 150 do
+		local _, r = body()
+		if not r then return end
+		if os.clock() - looked > 0.3 then
+			looked = os.clock()
+			why = X.threat(zone)
+			if why then break end
+		end
+		-- Stay with one petal until it is caught or on the ground, then take the closest of the rest
+		local function falling(p) return p.Parent == workspace.Particles and p.Position.Y > r.Position.Y - 3 end
+		if petal and not falling(petal) then petal = nil end
+		local dist
+		for _, p in ipairs(petal and {} or workspace.Particles:GetChildren()) do
+			if p.Name == "PetalPart" and p:IsA("BasePart") and falling(p) then
+				local d = flat(p.Position, r.Position)
+				if d < 60 and (not dist or d < dist) then petal, dist = p, d end
+			end
+		end
+		if vanished() then
+			gone = gone or os.clock()
+			if os.clock() - gone > (petal and 7 or 0.8) then break end
+		elseif label and label.Text ~= text then
+			text, gained = label.Text, os.clock()
+			_, least = X.bloomState(bloom.plant)
+			if os.clock() - t0 > 2 then X.lastRate = (first - least) / (os.clock() - t0) end
+		elseif os.clock() - gained > 8 then
+			why = "getting nowhere"
+			break
+		end
+		if petal then
+			step(Vector3.new(petal.Position.X, r.Position.Y, petal.Position.Z), 1, 0.15, swing)
+		elseif not gone then
+			turn += 0.8
+			step(Vector3.new(bloom.pos.X + math.cos(turn) * 5, r.Position.Y, bloom.pos.Z + math.sin(turn) * 5), 1.5, 1, swing)
+		end
+		swing()
+		task.wait() -- step() returns at once when already there, and a loop that never waits freezes the game
+	end
+	if X.lastRate then X.popRate, X.lastRate = math.clamp((X.popRate + X.lastRate) / 2, 5, 1000), nil end
+	if why then skip(bloom.key, why, 300) return end
+	loot(30, 6)
+end
+
+-- A walkable place near enough to click a sticker
+function X.standNear(pos, from)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { lp.Character, workspace.HiddenStickers, line }
+	local tries = 0
+	for _, away in ipairs({ 6, 14, 24, 34, 40 }) do
+		for angle = 0, 330, 30 do
+			local a = math.rad(angle)
+			for _, up in ipairs({ 8, 40 }) do
+				local hit = workspace:Raycast(pos + Vector3.new(math.cos(a) * away, up, math.sin(a) * away), Vector3.new(0, -90, 0), params)
+				local spot = hit and hit.Position + Vector3.new(0, 3, 0)
+				if spot and hit.Normal.Y > 0.7 and hit.Instance.CanCollide and hit.Instance.Name ~= "Lava" and (spot - pos).Magnitude < 42 then
+					tries += 1
+					if tries > 40 then return end
+					if makePath(from, spot) then return spot end
+				end
+			end
+		end
+	end
+end
+
+function X.nextSticker()
+	local folder = cfg.stickers and workspace:FindFirstChild("HiddenStickers")
+	local _, r = body()
+	if not folder or not r then return end
+	local list = {}
+	for _, part in ipairs(folder:GetChildren()) do
+		local click, decal = part:FindFirstChild("ClickDetector"), part:FindFirstChild("Decal")
+		local key = spotKey("sticker", part.Position)
+		-- Ones only the Sticker-Seeker tool shows are invisible and can't be clicked, so leave those
+		if click and click.MaxActivationDistance > 0 and decal and decal.Transparency < 1 and not skipped(key) then
+			table.insert(list, { key = key, pos = part.Position, part = part, click = click })
+		end
+	end
+	return closest(list, r.Position, function(e) return X.standNear(e.pos, r.Position) end, "can't get close enough")
+end
+
+function X.takeSticker(e)
+	say("going to a hidden sticker")
+	local arrived = walkTo(e.spot, 5)
+	local _, r = body()
+	if not r or S.replan or not S.running then return end
+	if not e.part.Parent then say("someone else got that sticker first") return end
+	if not arrived or (r.Position - e.pos).Magnitude > e.click.MaxActivationDistance then skip(e.key, "could not get close enough", 1800) return end
+	fireclickdetector(e.click)
+	local t0 = os.clock()
+	while e.part.Parent and os.clock() - t0 < 4 do task.wait(0.1) end
+	if e.part.Parent then skip(e.key, "the game did not hand it over", 1800) return end
+	S.stickers += 1
+	say("picked up a hidden sticker")
+end
+
+-- Something worth leaving a field for? Looks for paths in the background, so we never stand still for it.
+function X.interrupt()
+	if X.found then X.found = nil return true end
+	if not X.looking and os.clock() - (X.checked or 0) > 10 then
+		X.looking = true
+		task.spawn(function()
+			local ok, found = pcall(function() return X.nextSticker() or X.nextBloom() end)
+			X.found, X.looking, X.checked = ok and found ~= nil or nil, false, os.clock()
+		end)
+	end
+	return false
 end
 
 ---------------------------------------------------------------- farming
 local function farm(zone, home)
 	local ignore, t0 = {}, os.clock()
 	local function allowed(pos) return inZone(zone, pos, 2) end
+	local looked, why = 0, nil
+	local function danger()
+		if os.clock() - looked > 0.3 then looked, why = os.clock(), X.threat(zone) end
+		return why ~= nil
+	end
 	local function tick()
 		Collect.Run()
-		return bagFull()
+		return bagFull() or danger()
 	end
 	while S.running and not S.replan and not bagFull() and os.clock() - t0 < 300 do
 		local _, r = body()
 		if not r then return end
+		if danger() then
+			if why == "low health" then recover(home) else skip(zone.Name, why, 120) end
+			return
+		end
 		if not inZone(zone, r.Position, 0) and not walkTo(zone.Position + Vector3.new(0, 4, 0), 12) then return end
+		if X.interrupt() then return end
 		useFieldItems()
 		local after = chasers()
 		for _, foe in ipairs(after) do
@@ -776,11 +1203,8 @@ end
 
 ---------------------------------------------------------------- NPCs
 local function presentWanted()
-	for _, q in ipairs(readQuests()) do
-		for i, t in ipairs(cfg.off[q.name] and {} or q.tasks) do
-			local p = q.progress[i]
-			if (t.Type == "Give Presents" or t.Type == "Deliver Presents") and p and p[1] < 1 then return true end
-		end
+	for _, t in todo(readQuests()) do
+		if t.Type == "Give Presents" or t.Type == "Deliver Presents" then return true end
 	end
 	return false
 end
@@ -835,6 +1259,7 @@ local function talk(npc)
 	end
 	return known
 end
+
 local function stillActive(name)
 	for _, a in ipairs(Stats:Get().Quests.Active) do if a.Name == name then return true end end
 	return false
@@ -845,10 +1270,7 @@ local function turnIn(q)
 	local plat = npc and npc:FindFirstChild("Platform")
 	if not plat then skip(q.name, "NPC not found", 3600) return end
 	say("turning in " .. q.title .. " to " .. q.npc)
-	if not walkTo(plat.Position + Vector3.new(0, 3, 0), 7) then
-		if S.running and not S.replan then skip(q.name, "could not walk to " .. q.npc, 1800) end
-		return
-	end
+	if not goTo(above(plat), 7, q.name, nil, "could not walk to " .. q.npc) then return end
 	local before = readQuests()
 	-- The first talk can be an intro rather than the hand-in.
 	for _ = 1, 3 do
@@ -872,6 +1294,21 @@ end
 
 S.turnIn = turnIn
 
+-- Brown Bear has a new quest and one of his next prizes is wanted
+function X.askBear(quests)
+	if not (cfg.chase and cfg.acceptNew) or skipped("ask Brown Bear") then return false end
+	local helps = false
+	for item in pairs(X.wanted(quests)) do helps = helps or X.bearPrize(item) ~= nil end
+	if not helps then return false end
+	local ok, _, state = pcall(function() return Quests:GetPoolState(X.POOL, Stats:Get()) end)
+	local npc = workspace.NPCs:FindFirstChild("Brown Bear")
+	if not ok or state ~= "New" or not npc then return false end
+	say("asking Brown Bear for a quest")
+	if walkTo(above(npc.Platform), 7) then talk(npc) end
+	if S.running and not S.replan then skip("ask Brown Bear", "asked", 120) end
+	return true
+end
+
 ---------------------------------------------------------------- dispensers
 local function isFree(toy)
 	return not (toy:FindFirstChild("CostType") or toy:FindFirstChild("CostAmount") or toy:FindFirstChild("TicketCost"))
@@ -894,10 +1331,7 @@ end
 
 local function useDispenser(toy)
 	say("free pickup: " .. toy.Name)
-	if not walkTo(above(toy.Platform), 7) then
-		if S.running and not S.replan then skip(toy.Name, "could not reach it", 1800) end
-		return
-	end
+	if not goTo(above(toy.Platform), 7, toy.Name) then return end
 	if ToyAct.Search(lp) ~= toy then skip(toy.Name, "not usable here", 1800) return end
 	ToyAct.ButtonEffect(lp, toy)
 	skip(toy.Name, "used", 60) -- its real cooldown takes over after this
@@ -907,30 +1341,46 @@ local function useDispenser(toy)
 end
 
 ---------------------------------------------------------------- shopping and hatching
--- Upgrades in order. Items that are barely better than the one before are left out on purpose.
+-- Upgrades in order, one list per slot. Items that are barely better than the one before are left out on purpose.
+-- `worth` moves a list forward: walking speed helps with everything, a bigger bag saves trips.
 local GEAR = {
-	{ "Canister", "Mega-Jug", "Compressor", "Elite Barrel", "Port-O-Hive" },
-	{ "Super-Scooper", "Electro-Magnet", "Scissors", "Honey Dipper" },
+	{ worth = 4, "Basic Boots", "Hiking Boots", "Beekeeper's Boots" }, -- +4, +5, +6 walking speed
+	{ worth = 4, "Hasty Guard" }, -- 10% faster walking
+	{ worth = 2, "Canister", "Mega-Jug", "Compressor", "Elite Barrel", "Port-O-Hive", "Porcelain Port-O-Hive" },
+	{ worth = 2, "Belt Pocket", "Belt Bag", "Mondo Belt Bag" },
+	{ worth = 1, "Super-Scooper", "Electro-Magnet", "Scissors", "Honey Dipper", "Golden Rake", "Spark Staff", "Porcelain Dipper" },
+	{ worth = 1, "Helmet", "Propeller Hat", "Beekeeper's Mask" },
+	{ worth = 1, "Looker Guard" },
+	{ worth = 1, "Parachute", "Glider" },
+	{ worth = 2, "Hive Slot" }, -- room for one more bee, again and again
 }
-local GEAR_SHOPS = { "BasicShop", "ProShop" }
+local GEAR_SHOPS = { "BasicShop", "ProShop", "Mountaintop" }
 
 local function packOf(item)
 	local amount = item:FindFirstChild("ItemAmount")
 	return { Category = item.ItemCategory.Value, Type = item.ItemType.Value, Amount = amount and amount.Value or nil }
 end
 
--- Honey price, or nil if it can't be bought or costs anything besides honey.
+-- Honey price, or nil if it can't be bought. Second result: items it also costs that we don't have enough of.
+-- Never tickets or Robux.
 local function honeyPrice(pack)
 	local stats = Stats:Get()
-	if not Packages.CanPurchase(pack, stats) or not Packages.CanGive(pack, stats) then return nil end
-	local cost = Packages.GetCost(pack, stats)
-	if type(cost) ~= "table" then return nil end
-	local total = 0
+	local ok, cost = pcall(function()
+		return Packages.CanPurchase(pack, stats) and Packages.CanGive(pack, stats) and Packages.GetCost(pack, stats)
+	end)
+	if not ok or type(cost) ~= "table" then return nil end
+	local total, short = 0, nil
 	for _, c in ipairs(cost[1] and cost or { cost }) do
-		if c.Category ~= "Honey" or type(c.Amount) ~= "number" then return nil end
-		total += c.Amount
+		if type(c.Amount) ~= "number" then return nil end
+		if c.Category == "Honey" then
+			total += c.Amount
+		elseif c.Category == "Eggs" and c.Type ~= "Ticket" and pack.Category ~= "Eggs" then
+			if spare(c.Type, true) < c.Amount then short = short or {} short[c.Type] = c.Amount end
+		else
+			return nil
+		end
 	end
-	return total
+	return total, short
 end
 
 local function findItem(shops, kind)
@@ -958,15 +1408,19 @@ end
 
 local function eggCount() return Stats:Get().Eggs.Basic or 0 end
 
--- Cheapest thing worth having next: bag, tool or egg.
+-- What to buy next: the lowest price, counting what it is worth
 local function nextPurchase()
 	local best
-	local function consider(shop, item, label)
+	table.clear(X.short)
+	local function consider(shop, item, label, worth)
 		if not shop or skipped("buy " .. label) then return end
 		local pack = packOf(item)
-		local price = honeyPrice(pack)
-		if price and price > 0 and (not best or price < best.price) then
-			best = { shop = shop, pack = pack, price = price, label = label }
+		local price, short = honeyPrice(pack)
+		if short then
+			-- Not enough items for it yet: remember them, so fields that drop them get a nudge
+			for name, amount in pairs(price <= 2 * lp.CoreStats.Honey.Value and short or {}) do X.short[name] = math.max(X.short[name] or 0, amount) end
+		elseif price and price > 0 and (not best or price / worth < best.score) then
+			best = { shop = shop, pack = pack, price = price, label = label, score = price / worth }
 		end
 	end
 	if cfg.buyGear then
@@ -974,12 +1428,14 @@ local function nextPurchase()
 		for _, ladder in ipairs(GEAR) do
 			local from = 1
 			for i, kind in ipairs(ladder) do
-				if table.find(stats.Accessories or {}, kind) or table.find(stats.Collectors or {}, kind) then from = i + 1 end
+				for _, owned in ipairs({ "Accessories", "Collectors", "Parachutes" }) do
+					if table.find(stats[owned] or {}, kind) then from = i + 1 end
+				end
 			end
 			for i = from, #ladder do
 				if not skipped("buy " .. ladder[i]) then
 					local shop, item = findItem(GEAR_SHOPS, ladder[i])
-					consider(shop, item, ladder[i])
+					consider(shop, item, ladder[i], ladder.worth)
 					break
 				end
 			end
@@ -987,7 +1443,7 @@ local function nextPurchase()
 	end
 	if cfg.buyEggs and emptyCell() and eggCount() == 0 then
 		local shop, item = findItem({ "EggDispenser" }, "Basic")
-		consider(shop, item, "Basic Egg")
+		consider(shop, item, "Basic Egg", 2)
 	end
 	return best
 end
@@ -1003,8 +1459,8 @@ local function buy(want)
 	if not S.running or S.replan then return end
 	if ShopAct.Search(lp) ~= want.shop then skip("buy " .. want.label, "could not reach the shop", 1800) return end
 	-- Check again at the counter: the price or the balance may have changed on the way.
-	local price = honeyPrice(want.pack)
-	if not price or price > want.price or price > honeyNow() then return end
+	local price, short = honeyPrice(want.pack)
+	if not price or short or price > want.price or price > honeyNow() then return end
 	if not Events.ClientCall("ItemPackageEvent", "Purchase", want.pack) then
 		skip("buy " .. want.label, "the shop refused", 1800)
 		return
@@ -1013,7 +1469,7 @@ local function buy(want)
 	table.insert(S.bought, want.label)
 	say("bought " .. want.label)
 	task.wait(1)
-	if want.pack.Category ~= "Eggs" and not Packages.PlayerHasEquipped(want.pack, Stats:Get()) then
+	if want.pack.Category ~= "Eggs" and want.pack.Category ~= "HiveSlot" and not Packages.PlayerHasEquipped(want.pack, Stats:Get()) then
 		if Events.ClientCall("ItemPackageEvent", "Equip", want.pack) then
 			want.pack.Mute = false
 			Packages.Equip(want.pack, Stats:Get())
@@ -1030,12 +1486,16 @@ local function eggToHatch()
 	end
 end
 
-local function applyHive(egg, left, comb, seen, uses)
-	Stats:Set({ "Eggs", egg }, left)
+-- Puts an egg, treat or jelly into a hive cell and updates the game's own copy of the numbers
+local function putInHive(x, y, item, amount)
+	local left, ok, comb, seen, uses = Events.ClientCall("ConstructHiveCellFromEgg", x, y, item, amount, false, nil)
+	if not ok then return false end
+	Stats:Set({ "Eggs", item }, left)
 	Stats:Set("DiscoveredBees", seen)
 	Stats:Set("Honeycomb", comb)
 	Stats:Set({ "Totals", "EggUses" }, uses)
 	require(RS.GateManager).UpdateGateColors()
+	return true
 end
 
 local function weakestBee(kind)
@@ -1055,9 +1515,7 @@ local function giveBee(home, name, amount, kind)
 	local x, y = weakestBee(kind)
 	if not x or amount < 1 or not walkTo(above(home.Platform), 6) then return 0 end
 	say("giving " .. amount .. " " .. name .. " to the weakest bee")
-	local left, ok, comb, seen, uses = Events.ClientCall("ConstructHiveCellFromEgg", x, y, name, amount, false, nil)
-	if not ok then skip("feeding", "the hive refused", 600) return 0 end
-	applyHive(name, left, comb, seen, uses)
+	if not putInHive(x, y, name, amount) then skip("feeding", "the hive refused", 600) return 0 end
 	S.used += amount
 	task.wait(1)
 	return amount
@@ -1068,23 +1526,20 @@ local budget = {} -- uses still allowed per task, so a slow progress update can 
 
 -- First quest task that can be moved on with an item we own
 local function questItem(quests)
-	for _, q in ipairs(quests) do
-		for i, t in ipairs(cfg.off[q.name] and {} or q.tasks) do
-			local p = q.progress[i]
-			local name = t.Type == "Use Items" and t.Item or t.Type == "Feed Treats" and "Treat" or t.Type == "Use Gumdrops" and "Gumdrops"
-			if name and p and p[1] < 1 then
-				local key = q.name .. "/" .. i
-				budget[key] = budget[key] or math.ceil((tonumber(p[3]) or 1) - (tonumber(p[2]) or 0))
-				local amount = math.min(budget[key], spare(name))
-				local def = EggTypes.Get(name)
-				local how = name == "RoyalJelly" and "jelly" or def and def.TreatValue and "treat"
-					or (table.find(FIELD_ITEMS, name) or table.find(BAG_ITEMS, name)) and "field"
-				-- Royal Jelly replaces the bee for good, so only a plain Basic Bee may get it
-				if how == "jelly" and not weakestBee("Basic") then how = nil end
-				if name == "Micro-Converter" and pollen() <= 0 then how = nil end
-				if how and amount > 0 and not skipped("item " .. name) and not (how ~= "field" and skipped("feeding")) then
-					return { key = key, name = name, amount = amount, how = how, title = q.title }
-				end
+	for q, t, have, need, i in todo(quests) do
+		local name = t.Type == "Use Items" and t.Item or t.Type == "Feed Treats" and "Treat" or t.Type == "Use Gumdrops" and "Gumdrops"
+		if name then
+			local key = q.name .. "/" .. i
+			budget[key] = budget[key] or math.ceil(need - have)
+			local amount = math.min(budget[key], spare(name, true))
+			local def = EggTypes.Get(name)
+			local how = name == "RoyalJelly" and "jelly" or def and def.TreatValue and "treat"
+				or (table.find(FIELD_ITEMS, name) or table.find(BAG_ITEMS, name)) and "field"
+			-- Royal Jelly replaces the bee for good, so only a plain Basic Bee may get it
+			if how == "jelly" and not weakestBee("Basic") then how = nil end
+			if name == "Micro-Converter" and pollen() <= 0 then how = nil end
+			if how and amount > 0 and not skipped("item " .. name) and not (how ~= "field" and skipped("feeding")) then
+				return { key = key, name = name, amount = amount, how = how, title = q.title }
 			end
 		end
 	end
@@ -1111,7 +1566,7 @@ local function useQuestItem(home, job)
 		end
 		local t0 = os.clock()
 		while S.running and not S.replan and used < job.amount and os.clock() - t0 < 60 do
-			if useItem(job.name) then used += 1 end
+			if useItem(job.name, true) then used += 1 end
 			task.wait(1)
 		end
 		if used == 0 and S.running and not S.replan then skip("item " .. job.name, "still on cooldown", 120) end
@@ -1120,13 +1575,11 @@ local function useQuestItem(home, job)
 	Stats:Update()
 end
 S.questItem, S.useQuestItem = questItem, useQuestItem
+
 local function hatch(home, cell, egg)
 	say("hatching a " .. egg .. " Egg")
 	if not walkTo(above(home.Platform), 6) then return end
-	local x, y = cell.CellX.Value, cell.CellY.Value
-	local left, ok, comb, seen, uses = Events.ClientCall("ConstructHiveCellFromEgg", x, y, egg, 1, false, nil)
-	if not ok then skip("hatching", "the hive refused", 600) return end
-	applyHive(egg, left, comb, seen, uses)
+	if not putInHive(cell.CellX.Value, cell.CellY.Value, egg, 1) then skip("hatching", "the hive refused", 600) return end
 	S.hatched += 1
 	task.wait(1)
 	say("hatched " .. tostring(cell.CellType.Value):gsub("Bee$", " Bee"))
@@ -1160,6 +1613,8 @@ local function cycle()
 		if not claimHive() then task.wait(5) end
 		return
 	end
+	local hp = body()
+	if hp and hp.Health < hp.MaxHealth * cfg.retreat / 100 then recover(home) return end
 	if S.goHome or bagFull() then
 		S.goHome = false
 		if pollen() > 0 then
@@ -1174,6 +1629,7 @@ local function cycle()
 			if q.done and not cfg.off[q.name] and not skipped(q.name) then turnIn(q) return end
 		end
 	end
+	if X.askBear(quests) then return end
 	local egg = not skipped("hatching") and eggToHatch()
 	local cell = egg and emptyCell()
 	if cell then hatch(home, cell, egg) return end
@@ -1188,6 +1644,10 @@ local function cycle()
 		if toy then useDispenser(toy) return end
 	end
 
+	local sticker = X.nextSticker()
+	if sticker then X.takeSticker(sticker) return end
+	local bloom = X.nextBloom()
+	if bloom then X.popBloom(bloom) return end
 	local mob = readySpawner()
 	if mob then hunt(home, mob) return end
 	if not cfg.farm then
@@ -1199,11 +1659,7 @@ local function cycle()
 
 	local zone, helps, only = pickField(quests, above(home.Platform))
 	if not zone then
-		say("nothing to walk to right now, checking again soon")
-		for _ = 1, 30 do
-			if not S.running or S.replan then return end
-			task.wait(1)
-		end
+		rest("nothing to walk to right now, checking again soon")
 		return
 	end
 	S.plan = { field = zone.Name, helps = helps, only = only }
@@ -1296,9 +1752,12 @@ local function buildMenu()
 		return o
 	end
 	local function hoverable(b, idle)
+		local over = false
+		local function paint() b.BackgroundTransparency = over and HOVER or idle and idle() or 1 end
 		b.BackgroundColor3 = C.white
-		b.MouseEnter:Connect(function() b.BackgroundTransparency = HOVER end)
-		b.MouseLeave:Connect(function() b.BackgroundTransparency = idle and idle() or 1 end)
+		b.MouseEnter:Connect(function() over = true paint() end)
+		b.MouseLeave:Connect(function() over = false paint() end)
+		return paint
 	end
 
 	local W, H = 476, 490
@@ -1322,12 +1781,14 @@ local function buildMenu()
 	local pillDot = box(pill, C.good, 4, { Size = UDim2.fromOffset(8, 8), Position = UDim2.new(0, 18, 0.5, -4) })
 	make("TextLabel", pill, { Text = "Auto Quest", FontFace = SEMI, Position = UDim2.fromOffset(36, 0), Size = UDim2.new(1, -40, 1, 0) })
 
-	local function setShown(on) win.Visible, pill.Visible = on, not on end
+	local function setShown(on)
+		if not on then pill.Position = win.Position end -- shrinks where the window was
+		win.Visible, pill.Visible = on, not on
+	end
 	pill.MouseButton1Click:Connect(function() setShown(true) end)
 
 	-- Title bar: name, tab island, hide button
 	local head = make("Frame", win, { Size = UDim2.new(1, 0, 0, 56), Active = true })
-	make("TextLabel", head, { Text = "Auto Quest", FontFace = SEMI, Position = UDim2.fromOffset(16, 6), Size = UDim2.fromOffset(76, 44) })
 	local hideBtn = round(make("TextButton", head, { Text = "", Size = UDim2.fromOffset(32, 32), Position = UDim2.new(1, -42, 0, 12) }), 16)
 	hoverable(hideBtn)
 	box(hideBtn, C.soft, 1, { Size = UDim2.fromOffset(11, 2), Position = UDim2.new(0.5, -5, 0.5, -1) })
@@ -1335,33 +1796,12 @@ local function buildMenu()
 
 	local island = box(head, C.island, 22, {
 		Size = UDim2.fromOffset(0, 44), AutomaticSize = Enum.AutomaticSize.X,
-		AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 26, 0, 6),
+		Position = UDim2.fromOffset(12, 6),
 	})
 	outline(island)
 	table.insert(glass, island)
 	make("UIPadding", island, { PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 4), PaddingTop = UDim.new(0, 4) })
 	make("UIListLayout", island, { FillDirection = Enum.FillDirection.Horizontal, SortOrder = Enum.SortOrder.LayoutOrder })
-
-	-- Small icons drawn from frames, so nothing has to be downloaded
-	local function icon(parent, kind)
-		local holder = make("Frame", parent, { Size = UDim2.fromOffset(16, 16), LayoutOrder = 1 })
-		local parts = {}
-		local function part(x, y, w, h, px)
-			table.insert(parts, box(holder, C.soft, px or 1, { Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(w, h) }))
-		end
-		if kind == "Status" then
-			part(1, 9, 3, 6) part(6, 2, 3, 13) part(11, 6, 3, 9)
-		elseif kind == "Auto" then
-			part(7, 0, 2, 7) part(3, 3, 2, 3) part(11, 3, 2, 3) part(1, 6, 2, 6) part(13, 6, 2, 6) part(3, 12, 2, 2) part(11, 12, 2, 2) part(5, 14, 6, 2)
-		elseif kind == "Quests" then
-			for i = 0, 2 do part(1, 2 + i * 5, 3, 3, 2) part(6, 2.5 + i * 5, 9, 2) end
-		elseif kind == "Fields" then
-			part(1, 1, 6, 6, 2) part(9, 1, 6, 6, 2) part(1, 9, 6, 6, 2) part(9, 9, 6, 6, 2)
-		else
-			part(0, 4, 16, 2) part(0, 10, 16, 2) part(9, 2, 6, 6, 3) part(2, 8, 6, 6, 3)
-		end
-		return function(color) for _, p in ipairs(parts) do p.BackgroundColor3 = color end end
-	end
 
 	-- Page header, shared by every tab
 	local pageTitle = make("TextLabel", win, { FontFace = SEMI, TextSize = 25, Position = UDim2.fromOffset(20, 66), Size = UDim2.new(1, -140, 0, 28) })
@@ -1373,36 +1813,25 @@ local function buildMenu()
 	runBtn.MouseButton1Click:Connect(function() if S.running then stop() else start() end end)
 
 	local pages, tabs, current = {}, {}, "Status"
-	local refreshQuests, refreshFields, refreshAuto
+	local refreshQuests, refreshFields, refreshAuto, refreshSoon
 	local function showTab(name)
 		current = name
 		for n, p in pairs(pages) do
 			local on = n == name
 			p.Visible = on
-			tabs[n].button.BackgroundTransparency = on and 0 or 1
-			tabs[n].button.BackgroundColor3 = on and C.accent or C.white
-			tabs[n].label.Visible = on
-			tabs[n].tint(on and C.onAccent or C.soft)
+			tabs[n].BackgroundTransparency, tabs[n].BackgroundColor3 = on and 0 or 1, on and C.accent or C.white
+			tabs[n].TextColor3 = on and C.onAccent or C.soft
 		end
 		pageTitle.Text = name
-		if name == "Quests" then refreshQuests() elseif name == "Fields" then refreshFields() elseif name == "Auto" then refreshAuto() end
+		if name == "Quests" then refreshQuests() refreshSoon() elseif name == "Fields" then refreshFields() elseif name == "Auto" then refreshAuto() end
 	end
 	for i, name in ipairs({ "Status", "Auto", "Quests", "Fields", "Settings" }) do
-		local b = round(make("TextButton", island, { Text = "", Size = UDim2.fromOffset(0, 36), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = i }), 18)
+		-- Every tab keeps its width, so nothing moves under the mouse when switching
+		local b = round(make("TextButton", island, { Text = name, FontFace = SEMI, Size = UDim2.fromOffset(0, 36), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = i }), 18)
 		make("UIPadding", b, { PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12) })
-		make("UIListLayout", b, {
-			FillDirection = Enum.FillDirection.Horizontal, VerticalAlignment = Enum.VerticalAlignment.Center,
-			SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 8),
-		})
-		tabs[name] = {
-			button = b, tint = icon(b, name),
-			label = make("TextLabel", b, {
-				Text = name, FontFace = SEMI, TextColor3 = C.onAccent, LayoutOrder = 2, TextTruncate = Enum.TextTruncate.None,
-				Size = UDim2.fromOffset(0, 18), AutomaticSize = Enum.AutomaticSize.X,
-			}),
-		}
-		b.MouseEnter:Connect(function() if current ~= name then tabs[name].tint(C.ink) end end)
-		b.MouseLeave:Connect(function() if current ~= name then tabs[name].tint(C.soft) end end)
+		tabs[name] = b
+		b.MouseEnter:Connect(function() if current ~= name then b.TextColor3 = C.ink end end)
+		b.MouseLeave:Connect(function() if current ~= name then b.TextColor3 = C.soft end end)
 		b.MouseButton1Click:Connect(function() showTab(name) end)
 
 		pages[name] = make("ScrollingFrame", win, {
@@ -1456,12 +1885,33 @@ local function buildMenu()
 	local statusText = make("TextLabel", now, { FontFace = SEMI, TextSize = 16, Position = UDim2.fromOffset(32, 11), Size = UDim2.new(1, -44, 0, 20) })
 	local planText = make("TextLabel", now, { TextSize = 14, TextColor3 = C.soft, Position = UDim2.fromOffset(32, 32), Size = UDim2.new(1, -44, 0, 18) })
 	section(pages.Status, 2, "This session")
-	local statCard, statRows = card(pages.Status, 3), {}
-	for i, name in ipairs({ "Bag", "Honey made", "Honey per hour", "Saving for", "Bought", "Eggs hatched", "Quests turned in", "Mobs beaten", "Items used", "Free pickups", "Trips", "Running for" }) do
+	local statCard = card(pages.Status, 3)
+	local function short(n)
+		for _, u in ipairs({ { 1e12, "T" }, { 1e9, "B" }, { 1e6, "M" }, { 1e3, "K" } }) do
+			if n >= u[1] then return ("%.1f%s"):format(n / u[1], u[2]) end
+		end
+		return tostring(math.floor(n))
+	end
+	local STATS = {
+		{ "Bag", function() return short(pollen()) .. " / " .. short(capacity()) end },
+		{ "Honey made", function() return short(S.honey) end },
+		{ "Honey per hour", function() return S.active > 60 and short(S.honey / S.active * 3600) or "measuring" end },
+		{ "Saving for", function() return S.want and S.want.label .. ", " .. short(S.want.price) or "nothing" end },
+		{ "Bought", function() return #S.bought > 0 and #S.bought .. " (" .. S.bought[#S.bought] .. ")" or 0 end },
+		{ "Eggs hatched", function() return S.hatched end },
+		{ "Quests turned in", function() return #S.turnedIn end },
+		{ "Mobs beaten", function() S.kills = killTotal() - killsBefore return S.kills end },
+		{ "Items used", function() return S.used end },
+		{ "Stickers found", function() return S.stickers end },
+		{ "Free pickups", function() return #S.dispensed end },
+		{ "Trips", function() return S.trips end },
+		{ "Running for", function() return ("%d:%02d:%02d"):format(S.active // 3600, S.active % 3600 // 60, S.active % 60) end },
+	}
+	for i, stat in ipairs(STATS) do
 		local row = make("Frame", statCard, { Size = UDim2.new(1, 0, 0, 34), LayoutOrder = i })
 		if i > 1 then rule(row) end
-		make("TextLabel", row, { Text = name, TextColor3 = C.soft, Position = UDim2.fromOffset(12, 0), Size = UDim2.new(0.45, 0, 1, 0) })
-		statRows[name] = make("TextLabel", row, { FontFace = MONO, TextSize = 13, Position = UDim2.new(0.45, 0, 0, 0), Size = UDim2.new(0.55, -12, 1, 0), TextXAlignment = Enum.TextXAlignment.Right })
+		make("TextLabel", row, { Text = stat[1], TextColor3 = C.soft, Position = UDim2.fromOffset(12, 0), Size = UDim2.new(0.45, 0, 1, 0) })
+		stat.label = make("TextLabel", row, { FontFace = MONO, TextSize = 13, Position = UDim2.new(0.45, 0, 0, 0), Size = UDim2.new(0.55, -12, 1, 0), TextXAlignment = Enum.TextXAlignment.Right })
 	end
 	local keyHint = make("TextLabel", pages.Status, { TextSize = 14, TextColor3 = C.faint, Size = UDim2.new(1, -12, 0, 20), LayoutOrder = 4 })
 
@@ -1482,7 +1932,13 @@ local function buildMenu()
 				hoverable(b)
 				local who = tostring(q.npc)
 				local face = box(b, faceColor(who), 16, { Size = UDim2.fromOffset(32, 32), Position = UDim2.fromOffset(12, 13) })
-				make("TextLabel", face, { Text = who:sub(1, 1), FontFace = SEMI, TextColor3 = C.onAccent, Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center })
+				local ok, bear = pcall(function() return require(RS.Gui.QuestMenu.NPCIcons).Make(who) end)
+				if ok and bear then
+					bear.AnchorPoint, bear.Position, bear.Size = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5), UDim2.fromOffset(28, 28)
+					bear.BackgroundTransparency, bear.Parent = 1, face
+				else
+					make("TextLabel", face, { Text = who:sub(1, 1), FontFace = SEMI, TextColor3 = C.onAccent, Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center })
+				end
 				row = {
 					button = b, face = face, rule = rule(b), set = switch(b),
 					title = make("TextLabel", b, { FontFace = SEMI, Position = UDim2.fromOffset(56, 10), Size = UDim2.new(1, -190, 0, 19) }),
@@ -1513,6 +1969,56 @@ local function buildMenu()
 		end
 	end
 
+	-- Below the quests: where wanted items come from, then what the next quests will need
+	section(pages.Quests, 2, "Items to get")
+	local soonCard, soonRows = card(pages.Quests, 3), {}
+	local function itemName(name)
+		local def = EggTypes.Get(name)
+		return def and (def.PluralDisplayName or def.DisplayName) or name
+	end
+	local function source(name)
+		local from = {}
+		for _, q in ipairs(S.quests) do
+			local n = X.rewardAmount(Quests:Get(q.name), name)
+			if n then table.insert(from, n .. " from " .. q.title) end
+		end
+		local away, n = X.bearPrize(name)
+		if away then table.insert(from, n .. " after " .. away .. " Brown Bear quest" .. (away == 1 and "" or "s")) end
+		return #from > 0 and table.concat(from, ", ") or "Picked up along the way"
+	end
+	function refreshSoon()
+		local list = {}
+		for name, w in pairs(X.wanted(S.quests)) do
+			table.insert(list, { name = itemName(name), rank = 1, count = math.floor(w.have) .. " / " .. w.need, note = source(name) })
+		end
+		for _, e in ipairs(X.upcoming()) do
+			if e.kind == "save" then
+				table.insert(list, { name = itemName(e.item), rank = 2, count = itemCount(e.item) .. " / " .. e.amount, note = "Save up for " .. e.title .. ", " .. e.npc })
+			elseif e.kind == "later" then
+				table.insert(list, { name = itemName(e.item), rank = 3, count = tostring(e.amount), note = "Counts once you take " .. e.title })
+			else
+				table.insert(list, { name = "Sticker: " .. e.item, rank = 4, count = "", note = "For " .. e.title .. ", " .. e.npc })
+			end
+		end
+		table.sort(list, function(a, b) if a.rank ~= b.rank then return a.rank < b.rank end return a.name < b.name end)
+		for i = 1, math.max(#list, #soonRows) do
+			local row, e = soonRows[i], list[i]
+			if not row then
+				local f = make("Frame", soonCard, { Size = UDim2.new(1, 0, 0, 52), LayoutOrder = i })
+				if i > 1 then rule(f) end
+				row = {
+					frame = f,
+					name = make("TextLabel", f, { FontFace = MEDIUM, Position = UDim2.fromOffset(12, 8), Size = UDim2.new(1, -124, 0, 18) }),
+					note = make("TextLabel", f, { TextSize = 14, TextColor3 = C.soft, Position = UDim2.fromOffset(12, 27), Size = UDim2.new(1, -24, 0, 17) }),
+					count = make("TextLabel", f, { FontFace = MONO, TextSize = 13, Position = UDim2.new(1, -112, 0, 8), Size = UDim2.fromOffset(100, 18), TextXAlignment = Enum.TextXAlignment.Right }),
+				}
+				soonRows[i] = row
+			end
+			row.frame.Visible = e ~= nil
+			if e then row.name.Text, row.note.Text, row.count.Text = e.name, e.note, e.count end
+		end
+	end
+
 	-- Fields page: two columns of tiles, one can be picked
 	local grid = make("Frame", pages.Fields, { Size = FULL, AutomaticSize = Enum.AutomaticSize.Y })
 	make("UIGridLayout", grid, { CellSize = UDim2.new(0.5, -5, 0, 58), CellPadding = UDim2.fromOffset(8, 8), SortOrder = Enum.SortOrder.LayoutOrder })
@@ -1521,7 +2027,7 @@ local function buildMenu()
 	function refreshFields()
 		for name, t in pairs(tiles) do
 			local on = cfg.field == name
-			t.button.BackgroundTransparency = on and PICKED or 1
+			t.paint()
 			t.edge.Color, t.edge.Transparency = on and C.edge or C.white, on and 0 or LINE
 			t.box.BackgroundColor3 = on and C.accent or C.field
 			t.boxEdge.Enabled, t.mark.Visible = not on, on
@@ -1537,10 +2043,10 @@ local function buildMenu()
 	end
 	local function addField(name, label, zone, order)
 		local b = round(make("TextButton", grid, { Text = "", LayoutOrder = order }), 12)
-		hoverable(b, function() return cfg.field == name and PICKED or 1 end)
+		local paint = hoverable(b, function() return cfg.field == name and PICKED or 1 end)
 		local tick = box(b, C.field, 6, { Size = UDim2.fromOffset(20, 20), Position = UDim2.new(0, 12, 0.5, -10) })
 		tiles[name] = {
-			button = b, zone = zone, edge = outline(b), box = tick, boxEdge = outline(tick, C.edge, 0, 1.5),
+			paint = paint, zone = zone, edge = outline(b), box = tick, boxEdge = outline(tick, C.edge, 0, 1.5),
 			mark = box(tick, C.onAccent, 4, { Size = UDim2.fromOffset(8, 8), Position = UDim2.fromOffset(6, 6) }),
 			note = make("TextLabel", b, { TextSize = 13, TextColor3 = C.soft, Position = UDim2.fromOffset(43, 30), Size = UDim2.new(1, -49, 0, 16) }),
 		}
@@ -1594,9 +2100,12 @@ local function buildMenu()
 	toggle(questSet, 3, "turnIn", "Turn in quests", "Walks to the bear when one is done.")
 	toggle(questSet, 4, "acceptNew", "Take the next quest", "Talks to the bear again after turning in.")
 	toggle(questSet, 5, "dispensers", "Free pickups", "Dispensers and clocks that cost nothing.")
-	choice(questSet, 6, "Quest order", "Help the most at once, or finish one", function() return cfg.mode == "most" and "Most" or "One by one" end,
+	toggle(questSet, 6, "chase", "Go after quest items", "Pops blooms, does quests that pay them.")
+	toggle(questSet, 7, "lookAhead", "Save for later quests", "Keeps items your next quests need.")
+	toggle(questSet, 8, "stickers", "Find hidden stickers", "Walks to the ones on the map.")
+	choice(questSet, 9, "Quest order", "Help the most at once, or finish one", function() return cfg.mode == "most" and "Most" or "One by one" end,
 		function() cfg.mode = cfg.mode == "most" and "one" or "most" S.replan = true end)
-	choice(questSet, 7, "Go home at", "How full the bag gets first.", function() return cfg.bag .. "%" end,
+	choice(questSet, 10, "Go home at", "How full the bag gets first.", function() return cfg.bag .. "%" end,
 		function() cfg.bag = cfg.bag <= 50 and 100 or cfg.bag - 25 end)
 
 	section(pages.Auto, 3, "Auto kill")
@@ -1672,7 +2181,7 @@ local function buildMenu()
 
 	section(pages.Auto, 7, "Shopping and eggs")
 	local shopSet = card(pages.Auto, 8)
-	toggle(shopSet, 1, "buyGear", "Buy better gear", "Bags and tools that cost only honey.")
+	toggle(shopSet, 1, "buyGear", "Buy better gear", "Speed, bags, tools, glider and hive slots.")
 	toggle(shopSet, 2, "buyEggs", "Buy eggs", "Basic eggs while the hive has room.")
 	toggle(shopSet, 3, "hatch", "Hatch basic eggs", "Puts them in empty slots.")
 	toggle(shopSet, 4, "hatchSpecial", "Hatch special eggs", "Silver, gold and diamond, in empty slots.")
@@ -1759,14 +2268,12 @@ local function buildMenu()
 	toggle(otherSet, 1, "showPath", "Show path", "Draws a line along the route.")
 	choice(otherSet, 2, "Try skipped things again", "Clears stuck fields, quests and mobs.", function() return "Reset" end, function() table.clear(S.skips) end)
 	-- Look
-	local function place()
+	local function moveTo(x, y)
 		local s, area = winScale.Scale, gui.AbsoluteSize
-		local x, y = tonumber(cfg.pos.x) or 14, tonumber(cfg.pos.y) or -14
-		-- Keep the title bar reachable whatever the size of the game window
-		x = math.clamp(x, 0, math.max(0, area.X - 120))
-		y = math.clamp(y, H * s - area.Y, H * s - 60)
-		win.Position = UDim2.new(0, x, 1, y)
+		win.Position = UDim2.new(0, math.clamp(x, 0, math.max(0, area.X - W * s)), 1, math.clamp(y, math.min(0, H * s - area.Y), 0))
 	end
+	local function place() moveTo(tonumber(cfg.pos.x) or 14, tonumber(cfg.pos.y) or -14) end
+	gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(place)
 	function applyLook()
 		C.accent = Color3.fromHex(cfg.accent)
 		winScale.Scale, pillScale.Scale = scale * cfg.size / 100, scale * cfg.size / 100
@@ -1892,7 +2399,7 @@ local function buildMenu()
 		table.insert(conns, UIS.InputChanged:Connect(function(i)
 			if from and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
 				local d = i.Position - from
-				win.Position = UDim2.new(origin.X.Scale, origin.X.Offset + d.X, origin.Y.Scale, origin.Y.Offset + d.Y)
+				moveTo(origin.X.Offset + d.X, origin.Y.Offset + d.Y)
 			end
 		end))
 		table.insert(conns, UIS.InputEnded:Connect(function(i)
@@ -1901,7 +2408,6 @@ local function buildMenu()
 					from = nil
 					cfg.pos = { x = win.Position.X.Offset, y = win.Position.Y.Offset }
 					save()
-					place()
 				end
 			end
 		end))
@@ -1918,13 +2424,6 @@ local function buildMenu()
 			if k == key and ACTIONS[id] then ACTIONS[id]() return end
 		end
 	end))
-
-	local function short(n)
-		for _, u in ipairs({ { 1e12, "T" }, { 1e9, "B" }, { 1e6, "M" }, { 1e3, "K" } }) do
-			if n >= u[1] then return ("%.1f%s"):format(n / u[1], u[2]) end
-		end
-		return tostring(math.floor(n))
-	end
 
 	-- Always on while the script is loaded: Roblox fires Idled after a couple of quiet minutes and kicks at 20.
 	-- A right click counts as being here. It needs more rights than the game modules allow, so raise them just for that.
@@ -1960,19 +2459,7 @@ local function buildMenu()
 		statusText.Text = S.status:sub(1, 1):upper() .. S.status:sub(2)
 		planText.Text = S.plan.only and "Finishing " .. S.plan.only
 			or S.plan.field and S.plan.field .. " helps " .. S.plan.helps .. (S.plan.helps == 1 and " task" or " tasks") or "Choosing what to do"
-		statRows.Bag.Text = short(pollen()) .. " / " .. short(capacity())
-		statRows["Honey made"].Text = short(S.honey)
-		statRows["Honey per hour"].Text = S.active > 60 and short(S.honey / S.active * 3600) or "measuring"
-		statRows["Saving for"].Text = S.want and S.want.label .. ", " .. short(S.want.price) or "nothing"
-		statRows.Bought.Text = #S.bought > 0 and #S.bought .. " (" .. S.bought[#S.bought] .. ")" or "0"
-		statRows["Eggs hatched"].Text = tostring(S.hatched)
-		statRows["Quests turned in"].Text = tostring(#S.turnedIn)
-		S.kills = killTotal() - killsBefore
-		statRows["Mobs beaten"].Text = tostring(S.kills)
-		statRows["Items used"].Text = tostring(S.used)
-		statRows["Free pickups"].Text = tostring(#S.dispensed)
-		statRows.Trips.Text = tostring(S.trips)
-		statRows["Running for"].Text = ("%d:%02d:%02d"):format(S.active // 3600, S.active % 3600 // 60, S.active % 60)
+		for _, stat in ipairs(STATS) do stat.label.Text = tostring(stat[2]()) end
 	end
 
 	applyLook()
@@ -1985,7 +2472,7 @@ local function buildMenu()
 			local ok, err = pcall(function()
 				if n % 4 == 0 then S.quests = readQuests() end
 				refreshStatus()
-				if current == "Quests" then refreshQuests() elseif current == "Fields" then refreshFields() elseif current == "Auto" then refreshAuto() end
+				if current == "Quests" then refreshQuests() refreshSoon() elseif current == "Fields" then refreshFields() elseif current == "Auto" and n % 2 == 0 then refreshAuto() end
 			end)
 			if not ok then S.uiError = tostring(err) end
 			n += 1
