@@ -29,7 +29,7 @@ env.AutoQuest = S
 local FILE = "autoquest_settings.json"
 local BEHAVIOUR = { -- what the script does. Every switch starts off.
 	farm = false, turnIn = false, acceptNew = false, dispensers = false, tokens = false,
-	buyGear = false, buyEggs = false, hatch = false, hatchSpecial = false, feed = false, questItems = false,
+	buyGear = false, buyEggs = false, hatch = false, hatchSpecial = false, feed = false, questItems = false, jelly = false,
 	chase = false, lookAhead = false, stickers = false,
 	mobs = {}, items = {}, off = {},
 	mode = "most", field = "", bag = 100, retreat = 40, itemEvery = 60, itemKeep = 0,
@@ -37,6 +37,7 @@ local BEHAVIOUR = { -- what the script does. Every switch starts off.
 local LOOK = { showPath = false, accent = "F5F5F5", lineColor = "F5B731", lineWidth = 45, size = 100, glass = 0 }
 local cfg = {
 	version = 2, pos = {}, pill = {}, config = "",
+	hook = "", noteQuests = false, noteBuys = false, noteTrouble = false, report = 0, -- Discord
 	keys = { toggle = "P", menu = "RightShift", home = "", skip = "", path = "" },
 }
 local function copy(v)
@@ -94,6 +95,7 @@ local function say(msg)
 	table.insert(S.log, os.date("%X ") .. msg)
 	if #S.log > 40 then table.remove(S.log, 1) end
 	print("[AutoQuest] " .. msg)
+	if S.tell then S.tell(msg) end
 end
 
 local function skip(name, why, seconds)
@@ -1502,7 +1504,8 @@ local function weakestBee(kind)
 	local x, y, low
 	for cx, column in pairs(Stats:Get().Honeycomb or {}) do
 		for cy, bee in pairs(column) do
-			if type(bee) == "table" and bee.Type and (not kind or bee.Type == kind) and (not low or (bee.Lvl or 1) < low) then
+			-- Asking for a kind means it will be replaced, so gifted ones are left out
+			if type(bee) == "table" and bee.Type and (not kind or bee.Type == kind and not BeeStats.HasTrait(bee, "Gifted")) and (not low or (bee.Lvl or 1) < low) then
 				x, y, low = tonumber((tostring(cx):gsub("%D", ""))), tonumber((tostring(cy):gsub("%D", ""))), bee.Lvl or 1
 			end
 		end
@@ -1519,6 +1522,19 @@ local function giveBee(home, name, amount, kind)
 	S.used += amount
 	task.wait(1)
 	return amount
+end
+
+-- Royal Jelly turns a bee into a random other one, so only plain Basic Bees get it.
+-- The switch asks for it outright, so this does not wait for later quests like other items do.
+function X.jellyReady()
+	return cfg.jelly and not skipped("feeding") and spare("RoyalJelly", true) > 0 and weakestBee("Basic") ~= nil
+end
+function X.useJelly(home)
+	local x, y = weakestBee("Basic")
+	if giveBee(home, "RoyalJelly", 1, "Basic") < 1 then return end
+	local column = (Stats:Get().Honeycomb or {})["x" .. x]
+	local bee = column and column["y" .. y]
+	say("Royal Jelly made a " .. tostring(bee and bee.Type or "new") .. " Bee")
 end
 
 ---------------------------------------------------------------- items for quests
@@ -1635,6 +1651,7 @@ local function cycle()
 	if cell then hatch(home, cell, egg) return end
 	local job = cfg.questItems and questItem(quests)
 	if job then useQuestItem(home, job) return end
+	if X.jellyReady() then X.useJelly(home) return end
 	if cfg.feed and spare("Treat") > 0 and not skipped("feeding") then giveBee(home, "Treat", spare("Treat")) return end
 	local want = nextPurchase()
 	S.want = want
@@ -1703,6 +1720,72 @@ local function stop()
 	if h and r then h:MoveTo(r.Position) end
 end
 S.start, S.stop = start, stop
+
+---------------------------------------------------------------- Discord
+-- Posts to your own webhook. The link lives in the settings file on this PC and nowhere else.
+local D = { queue = {}, state = "" }
+S.discord = D
+D.KINDS = {
+	{ "^completed ", "noteQuests" }, { "^bought ", "noteBuys" }, { "^hatched ", "noteBuys" },
+	{ "^error", "noteTrouble" },
+}
+
+-- Only real Discord webhook links, so the messages can't end up anywhere else
+function D.valid(url)
+	local host = url:match("^https://([%w%.]+)/api/webhooks/%d+/[%w_%-]+$")
+	return host ~= nil and table.find({ "discord.com", "discordapp.com", "ptb.discord.com", "canary.discord.com" }, host) ~= nil
+end
+
+-- Returns true, or false with a reason and whether trying again later makes sense
+function D.post(title, text)
+	local send = request or http_request
+	if not send then return false, "This executor can't send web requests", false end
+	local ok, res = pcall(send, {
+		Url = cfg.hook, Method = "POST", Headers = { ["Content-Type"] = "application/json" },
+		Body = Http:JSONEncode({
+			username = "Auto Quest", allowed_mentions = { parse = {} },
+			embeds = { { title = title, description = text:sub(1, 3500), color = tonumber(cfg.lineColor, 16), timestamp = DateTime.now():ToIsoDate() } },
+		}),
+	})
+	local code = ok and type(res) == "table" and tonumber(res.StatusCode) or 0
+	if code >= 200 and code < 300 then return true end
+	if code == 401 or code == 403 or code == 404 then return false, "Discord doesn't know this webhook", false end
+	if code == 429 then return false, "Discord asked to slow down", true end
+	return false, code == 0 and "Couldn't reach Discord" or "Discord answered " .. code, code == 0 or code >= 500
+end
+
+function S.tell(msg)
+	if cfg.hook == "" then return end
+	for _, kind in ipairs(D.KINDS) do
+		if cfg[kind[2]] and msg:find(kind[1]) then
+			table.insert(D.queue, msg:sub(1, 1):upper() .. msg:sub(2))
+			if #D.queue > 25 then table.remove(D.queue, 1) end
+			return
+		end
+	end
+end
+
+-- Things that happen close together go out as one message
+task.spawn(function()
+	local pause, lastReport = 5, os.clock()
+	while S.alive do
+		task.wait(pause)
+		pause = 5
+		if cfg.hook == "" or cfg.report == 0 or not S.running then lastReport = math.max(lastReport, os.clock() - cfg.report * 60) end
+		if cfg.hook ~= "" then
+			local sent, why, again = true, nil, nil
+			if #D.queue > 0 then
+				local n = #D.queue
+				sent, why, again = D.post("Auto Quest", table.concat(D.queue, "\n", 1, n))
+				if sent or not again then for _ = 1, n do table.remove(D.queue, 1) end end
+			elseif cfg.report > 0 and S.running and S.summary and os.clock() - lastReport >= cfg.report * 60 then
+				lastReport = os.clock()
+				sent, why, again = D.post("Summary", S.summary())
+			end
+			if not sent then D.state, pause = why, again and 60 or 5 elseif #D.queue == 0 and D.state ~= "" then D.state = "" end
+		end
+	end
+end)
 
 ---------------------------------------------------------------- menu (styled after Roster)
 local function buildMenu()
@@ -1962,6 +2045,16 @@ local function buildMenu()
 		{ "Free pickups", function() return #S.dispensed end },
 		{ "Trips to the hive", function() return S.trips end },
 	}
+	function S.summary()
+		local lines = { "**Now:** " .. S.status }
+		for _, list in ipairs({ BIG, STATS }) do
+			for _, stat in ipairs(list) do
+				local v = stat[2]()
+				if v ~= 0 then table.insert(lines, "**" .. stat[1] .. ":** " .. tostring(v)) end
+			end
+		end
+		return table.concat(lines, "\n")
+	end
 	local statCard = card(pages.Status, 3)
 	for i, stat in ipairs(STATS) do
 		stat.row = make("Frame", statCard, { Size = UDim2.new(1, 0, 0, 32), LayoutOrder = i })
@@ -2148,6 +2241,21 @@ local function buildMenu()
 		b.MouseButton1Click:Connect(function() click() save() refresh() end)
 	end
 
+	local function entry(parent, hint) -- a text box with a button
+		local row = make("Frame", parent, { Size = UDim2.new(1, 0, 0, 54), LayoutOrder = 1 })
+		local input = round(make("TextBox", row, {
+			Text = "", PlaceholderText = hint, PlaceholderColor3 = C.faint, FontFace = BODY, TextSize = 15, TextColor3 = C.ink,
+			TextXAlignment = Enum.TextXAlignment.Left, ClearTextOnFocus = false, BackgroundColor3 = C.field, ClipsDescendants = true,
+			Position = UDim2.fromOffset(12, 10), Size = UDim2.new(1, -112, 0, 34),
+		}), 10)
+		outline(input)
+		make("UIPadding", input, { PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12) })
+		return input, round(make("TextButton", row, {
+			Text = "Save", FontFace = SEMI, BackgroundColor3 = C.raised, BackgroundTransparency = 0,
+			Position = UDim2.new(1, -92, 0, 10), Size = UDim2.fromOffset(80, 34),
+		}), 17)
+	end
+
 	-- Auto page: every switch, all off to begin with
 	local questSet = group(pages.Auto, 1, "Quests and fields", true, function()
 		return count({}, { "farm", "tokens", "turnIn", "acceptNew", "dispensers", "chase", "lookAhead", "stickers" })
@@ -2199,7 +2307,7 @@ local function buildMenu()
 	choice(mobSet, #MOBS + 1, "Run away at", "Health left when it goes to rest.", function() return cfg.retreat .. "%" end,
 		function() cfg.retreat = cfg.retreat >= 70 and 30 or cfg.retreat + 10 end)
 
-	local itemSet, itemRows = group(pages.Auto, 5, "Use items", false, function() return count(cfg.items, { "questItems", "feed" }) end), {}
+	local itemSet, itemRows = group(pages.Auto, 5, "Use items", false, function() return count(cfg.items, { "questItems", "feed", "jelly" }) end), {}
 	choice(itemSet, 1, "Use each one every", "Longer if the item has its own cooldown.", function() return cfg.itemEvery < 60 and cfg.itemEvery .. " sec" or cfg.itemEvery // 60 .. " min" end,
 		function() cfg.itemEvery = ({ [30] = 60, [60] = 120, [120] = 300, [300] = 600 })[cfg.itemEvery] or 30 end)
 	choice(itemSet, 2, "Always keep", "Never uses the last few of anything.", function() return tostring(cfg.itemKeep) end,
@@ -2218,6 +2326,7 @@ local function buildMenu()
 	end
 	for i, name in ipairs(FIELD_ITEMS) do addItem(name, 10 + i, "used in fields") end
 	for i, name in ipairs(BAG_ITEMS) do addItem(name, 50 + i, "used when the bag is full") end
+	toggle(itemSet, 4, "jelly", "Royal Jelly on basic bees", "Turns them into better ones, never gifted ones.")
 	toggle(itemSet, 90, "feed", "Feed treats", "Gives plain treats to your weakest bee.")
 
 	function refreshAuto()
@@ -2263,18 +2372,7 @@ local function buildMenu()
 	end
 
 	local configSet, configRows = group(pages.Settings, 1, "Configurations", true, function() return cfg.config end), {}
-	local newRow = make("Frame", configSet, { Size = UDim2.new(1, 0, 0, 54), LayoutOrder = 1 })
-	local nameBox = round(make("TextBox", newRow, {
-		Text = "", PlaceholderText = "Name this setup", PlaceholderColor3 = C.faint, FontFace = BODY, TextSize = 15, TextColor3 = C.ink,
-		TextXAlignment = Enum.TextXAlignment.Left, ClearTextOnFocus = false, BackgroundColor3 = C.field, ClipsDescendants = true,
-		Position = UDim2.fromOffset(12, 10), Size = UDim2.new(1, -112, 0, 34),
-	}), 10)
-	outline(nameBox)
-	make("UIPadding", nameBox, { PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12) })
-	local saveBtn = round(make("TextButton", newRow, {
-		Text = "Save", FontFace = SEMI, BackgroundColor3 = C.raised, BackgroundTransparency = 0,
-		Position = UDim2.new(1, -92, 0, 10), Size = UDim2.fromOffset(80, 34),
-	}), 17)
+	local nameBox, saveBtn = entry(configSet, "Name this setup")
 	local function refreshConfigs()
 		for _, row in pairs(configRows) do row:Destroy() end
 		table.clear(configRows)
@@ -2317,6 +2415,44 @@ local function buildMenu()
 	end
 	saveBtn.MouseButton1Click:Connect(saveConfig)
 	choice(configSet, 100, "Everything off", "Turns off every switch in Auto.", function() return "Turn off" end, function() useConfig({}, "") end)
+
+	-- Discord. The saved link is never shown again, only its last four characters.
+	local hookSet = group(pages.Settings, 7, "Discord", false, function()
+		return cfg.hook == "" and "Not set up" or D.state ~= "" and "Problem" or "Connected"
+	end)
+	local hookBox, hookBtn = entry(hookSet, "")
+	local hookTest, hookNote = setting(hookSet, 2, "Send a test message", "")
+	local function refreshHook(note)
+		local set = cfg.hook ~= ""
+		hookBox.PlaceholderText = set and "Saved, ends in " .. cfg.hook:sub(-4) or "Paste your webhook link"
+		hookBtn.Text = hookBox.Text == "" and set and "Remove" or "Save"
+		hookNote.Text = note or D.state ~= "" and D.state or set and "Posts one message to your channel." or "Save a link first."
+	end
+	hookBox:GetPropertyChangedSignal("Text"):Connect(function() refreshHook() end)
+	hookBtn.MouseButton1Click:Connect(function()
+		local url = hookBox.Text:gsub("%s", "")
+		if url ~= "" and not D.valid(url) then refreshHook("That is not a Discord webhook link.") return end
+		cfg.hook, D.state, hookBox.Text = url, "", ""
+		table.clear(D.queue)
+		save()
+		refreshHook(url ~= "" and "Saved. Press here to try it." or "Removed.")
+	end)
+	hookTest.MouseButton1Click:Connect(function()
+		if cfg.hook == "" then return end
+		refreshHook("Sending...")
+		task.spawn(function() -- web requests can't wait inside a click
+			local ok, why = D.post("It works", "Auto Quest can post here now.")
+			D.state = ok and "" or why
+			refreshHook(ok and "Sent, check your channel." or why .. ".")
+		end)
+	end)
+	table.insert(settingRefresh, function() refreshHook() end)
+	toggle(hookSet, 3, "noteQuests", "Quests", "When one is turned in.")
+	toggle(hookSet, 4, "noteBuys", "Gear and eggs", "When it buys or hatches something.")
+	toggle(hookSet, 5, "noteTrouble", "Problems", "Errors and disconnects.")
+	choice(hookSet, 6, "Summary", "Honey, quests and more, every so often.", function()
+		return cfg.report == 0 and "Off" or cfg.report < 60 and cfg.report .. " min" or cfg.report // 60 .. " hour" .. (cfg.report > 60 and "s" or "")
+	end, function() cfg.report = ({ [0] = 15, [15] = 30, [30] = 60, [60] = 180 })[cfg.report] or 0 end)
 
 	local otherSet = group(pages.Settings, 11, "Other", false)
 	toggle(otherSet, 1, "showPath", "Show path", "Draws a line along the route.")
@@ -2463,6 +2599,16 @@ local function buildMenu()
 		if setthreadidentity then setthreadidentity(2) end
 		if ok then S.afk = (S.afk or 0) + 1 else S.uiError = "anti-AFK: " .. tostring(err) end
 	end))
+
+	-- Needs more rights than the rest, and is only a nice extra, so it may never stop the script from starting
+	if setthreadidentity then setthreadidentity(8) end
+	pcall(function()
+		table.insert(conns, game:GetService("GuiService").ErrorMessageChanged:Connect(function(message)
+			if cfg.hook ~= "" and cfg.noteTrouble and message ~= "" then task.spawn(D.post, "Disconnected", message) end
+		end))
+		D.watching = true
+	end)
+	if setthreadidentity then setthreadidentity(2) end
 
 	local lastHoney = lp.CoreStats.Honey.Value
 	table.insert(conns, lp.CoreStats.Honey.Changed:Connect(function(v)
