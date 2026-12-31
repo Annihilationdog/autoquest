@@ -775,24 +775,66 @@ local function convert(plat)
 end
 
 ---------------------------------------------------------------- NPCs
--- Opens the dialogue and clicks through it. Never picks an option for the player.
+local function presentWanted()
+	for _, q in ipairs(readQuests()) do
+		for i, t in ipairs(cfg.off[q.name] and {} or q.tasks) do
+			local p = q.progress[i]
+			if (t.Type == "Give Presents" or t.Type == "Deliver Presents") and p and p[1] < 1 then return true end
+		end
+	end
+	return false
+end
+
+-- Which choice to click: hand over a present if a quest needs it, otherwise just talk.
+-- Nothing for questions we don't know, since some choices spend things.
+local function chooseOption(frame)
+	local talkTo, present
+	for i = 1, 3 do
+		local b = frame:FindFirstChild("Option" .. i)
+		if b and b.Visible and b.TextTransparency < 0.5 then
+			if b.Text:find("Talk to ", 1, true) then talkTo = talkTo or b end
+			if b.Text:find("Give Present", 1, true) then present = present or b end
+		end
+	end
+	return present and presentWanted() and present or talkTo
+end
+S.chooseOption = chooseOption
+
+-- Opens the dialogue and clicks through it. Returns false after leaving a question it doesn't know.
 local function talk(npc)
 	local active = lp.PlayerGui.Camera.Controllers.NPC.ActiveNPC
 	local gui = lp.PlayerGui.ScreenGui.NPC
-	if NpcAct.Search(lp) ~= npc then return end
+	if NpcAct.Search(lp) ~= npc then return true end
 	if active.Value ~= npc then NpcAct.ButtonEffect(lp, npc) end
 	task.wait(1.5)
-	local t0 = os.clock()
+	local t0, picks, known = os.clock(), 0, true
 	while S.running and active.Value == npc and os.clock() - t0 < 60 do
 		if gui.OptionFrame.Visible then
-			say(npc.Name .. " is asking a question: answer it yourself")
-			while S.running and active.Value == npc and gui.OptionFrame.Visible do task.wait(0.5) end
+			local pick = picks < 3 and chooseOption(gui.OptionFrame)
+			if pick then
+				picks += 1
+				say("picking: " .. pick.Text:gsub("^%W+", ""))
+				task.wait(0.4) -- the game ignores clicks right after the choices appear
+				firesignal(pick.MouseButton1Click)
+				task.wait(0.6)
+			else
+				say(npc.Name .. " asks something new, answer it or I'll move on")
+				local asked = os.clock()
+				while S.running and active.Value == npc and gui.OptionFrame.Visible and os.clock() - asked < 15 do task.wait(0.5) end
+				if gui.OptionFrame.Visible then known = false break end
+			end
+		else
+			firesignal(gui.ButtonOverlay.MouseButton1Click)
+			task.wait(0.4)
 		end
-		firesignal(gui.ButtonOverlay.MouseButton1Click)
-		task.wait(0.4)
 	end
+	-- Close a chat that is still open. Going back to the default camera also gives back camera and movement.
+	if S.running and active.Value == npc then
+		active.Value = nil
+		lp.PlayerGui.Camera.CamState.Value = "Default"
+	end
+	return known
 end
-
 local function stillActive(name)
 	for _, a in ipairs(Stats:Get().Quests.Active) do if a.Name == name then return true end end
 	return false
@@ -811,7 +853,7 @@ local function turnIn(q)
 	-- The first talk can be an intro rather than the hand-in.
 	for _ = 1, 3 do
 		if not S.running or not stillActive(q.name) then break end
-		talk(npc)
+		if not talk(npc) then skip(q.name, q.npc .. " asked something new", 600) break end
 		task.wait(2)
 	end
 	-- One chat can hand in a different finished quest, so count whatever left the list.
@@ -823,10 +865,12 @@ local function turnIn(q)
 	end
 	if not stillActive(q.name) then
 		if cfg.acceptNew then talk(npc) end
-	elseif S.running then
+	elseif S.running and not skipped(q.name) then
 		skip(q.name, q.npc .. " would not take it", 7200)
 	end
 end
+
+S.turnIn = turnIn
 
 ---------------------------------------------------------------- dispensers
 local function isFree(toy)
