@@ -36,7 +36,7 @@ local BEHAVIOUR = { -- what the script does. Every switch starts off.
 }
 local LOOK = { showPath = false, accent = "F5F5F5", lineColor = "F5B731", lineWidth = 45, size = 100, glass = 0 }
 local cfg = {
-	version = 2, pos = {}, config = "",
+	version = 2, pos = {}, pill = {}, config = "",
 	keys = { toggle = "P", menu = "RightShift", home = "", skip = "", path = "" },
 }
 local function copy(v)
@@ -689,12 +689,12 @@ end
 
 ---------------------------------------------------------------- mobs
 local MOBS = {
-	{ "Ladybug", "Ladybugs", "Easy. Mushroom, Clover, Strawberry." },
-	{ "Rhino Beetle", "Rhino beetles", "Easy. Blue Flower, Clover, Bamboo." },
-	{ "Spider", "Spider", "Medium. Spider Field." },
-	{ "Mantis", "Mantises", "Medium. Pineapple, Pine Tree." },
-	{ "Scorpion", "Scorpions", "Medium. Rose Field." },
-	{ "Werewolf", "Werewolf", "Hard. Needs strong bees." },
+	{ "Ladybug", "Ladybugs", "Mushroom, Clover, Strawberry" },
+	{ "Rhino Beetle", "Rhino beetles", "Blue Flower, Clover, Bamboo" },
+	{ "Spider", "Spider", "Spider Field" },
+	{ "Mantis", "Mantises", "Pineapple, Pine Tree" },
+	{ "Scorpion", "Scorpions", "Rose Field" },
+	{ "Werewolf", "Werewolf", "Needs strong bees" },
 }
 
 -- Living mobs that are after this player
@@ -1711,16 +1711,14 @@ local function buildMenu()
 		field = Color3.fromHex("191919"), raised = Color3.fromHex("222222"), edge = Color3.fromHex("6E6E6E"),
 		ink = Color3.fromHex("EDEDED"), soft = Color3.fromHex("B0B0B0"), faint = Color3.fromHex("949494"),
 		accent = Color3.fromHex("F5F5F5"), onAccent = Color3.fromHex("0A0A0A"), white = Color3.new(1, 1, 1),
-		good = Color3.fromHex("4ADE80"), busy = Color3.fromHex("60A5FA"), attention = Color3.fromHex("FB923C"),
+		good = Color3.fromHex("4ADE80"), attention = Color3.fromHex("FB923C"),
 	}
-	local FACES = { "7AB0FF", "C8F04B", "5EE0C1", "FB9A5B", "B69CFF", "FF8FB3", "FFD166" }
 	local LINE, HOVER, PICKED = 0.89, 0.93, 0.91 -- transparency of white over the panel
 
 	local FAMILY = "rbxasset://fonts/families/BuilderSans.json"
 	local BODY = Font.new(FAMILY, Enum.FontWeight.Regular)
 	local MEDIUM = Font.new(FAMILY, Enum.FontWeight.Medium)
 	local SEMI = Font.new(FAMILY, Enum.FontWeight.SemiBold)
-	local MONO = Font.fromEnum(Enum.Font.RobotoMono)
 
 	local function make(class, parent, props)
 		local o = Instance.new(class)
@@ -1772,23 +1770,65 @@ local function buildMenu()
 	outline(win)
 	local glass = { win } -- surfaces that follow the see-through setting
 
+	-- The small version: what it is doing now and how full the bag is. Drag it anywhere, click to open the menu.
 	local pill = round(make("TextButton", gui, {
-		Size = UDim2.fromOffset(134, 44), AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 14, 1, -14), Visible = false,
-		BackgroundColor3 = C.island, BackgroundTransparency = 0, Text = "",
-	}), 22)
+		Size = UDim2.fromOffset(250, 52), AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 14, 1, -14), Visible = false,
+		BackgroundColor3 = C.ground, BackgroundTransparency = 0, Text = "",
+	}), 16)
+	table.insert(glass, pill)
 	local pillScale = make("UIScale", pill, { Scale = scale })
 	outline(pill)
-	local pillDot = box(pill, C.good, 4, { Size = UDim2.fromOffset(8, 8), Position = UDim2.new(0, 18, 0.5, -4) })
-	make("TextLabel", pill, { Text = "Auto Quest", FontFace = SEMI, Position = UDim2.fromOffset(36, 0), Size = UDim2.new(1, -40, 1, 0) })
+	local pillDot = box(pill, C.good, 4, { Size = UDim2.fromOffset(8, 8), Position = UDim2.fromOffset(16, 14) })
+	local pillText = make("TextLabel", pill, { FontFace = SEMI, Position = UDim2.fromOffset(34, 8), Size = UDim2.new(1, -48, 0, 19) })
+	local pillNote = make("TextLabel", pill, { TextSize = 13, TextColor3 = C.soft, Position = UDim2.fromOffset(34, 27), Size = UDim2.new(1, -48, 0, 16) })
 
+	-- Puts the window or the pill at a spot, always fully on screen
+	local function moveTo(frame, x, y)
+		local size, area = frame.Size, gui.AbsoluteSize
+		local w, h = size.X.Offset * winScale.Scale, size.Y.Offset * winScale.Scale
+		frame.Position = UDim2.new(0, math.clamp(x, 0, math.max(0, area.X - w)), 1, math.clamp(y, math.min(0, h - area.Y), 0))
+	end
+	local function placePill() -- where you left it, or else where the window is
+		moveTo(pill, tonumber(cfg.pill.x) or win.Position.X.Offset, tonumber(cfg.pill.y) or win.Position.Y.Offset)
+	end
 	local function setShown(on)
-		if not on then pill.Position = win.Position end -- shrinks where the window was
+		if not on then placePill() end
 		win.Visible, pill.Visible = on, not on
 	end
-	pill.MouseButton1Click:Connect(function() setShown(true) end)
 
-	-- Title bar: name, tab island, hide button
+	-- Drag `frame` by `handle`; the spot is kept in cfg[key]. A press that hardly moves counts as a click.
+	local conns = {}
+	local function draggable(handle, frame, key, click)
+		local from, origin, moved
+		handle.InputBegan:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+				from, origin, moved = i.Position, frame.Position, false
+			end
+		end)
+		table.insert(conns, UIS.InputChanged:Connect(function(i)
+			if from and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+				local d = i.Position - from
+				moved = moved or d.Magnitude > 5
+				if moved then moveTo(frame, origin.X.Offset + d.X, origin.Y.Offset + d.Y) end
+			end
+		end))
+		table.insert(conns, UIS.InputEnded:Connect(function(i)
+			if from and (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) then
+				from = nil
+				if moved then
+					cfg[key] = { x = frame.Position.X.Offset, y = frame.Position.Y.Offset }
+					save()
+				elseif click then
+					click()
+				end
+			end
+		end))
+	end
+	draggable(pill, pill, "pill", function() setShown(true) end)
+
+	-- Title bar: tabs, start/stop, hide
 	local head = make("Frame", win, { Size = UDim2.new(1, 0, 0, 56), Active = true })
+	draggable(head, win, "pos")
 	local hideBtn = round(make("TextButton", head, { Text = "", Size = UDim2.fromOffset(32, 32), Position = UDim2.new(1, -42, 0, 12) }), 16)
 	hoverable(hideBtn)
 	box(hideBtn, C.soft, 1, { Size = UDim2.fromOffset(11, 2), Position = UDim2.new(0.5, -5, 0.5, -1) })
@@ -1803,12 +1843,9 @@ local function buildMenu()
 	make("UIPadding", island, { PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 4), PaddingTop = UDim.new(0, 4) })
 	make("UIListLayout", island, { FillDirection = Enum.FillDirection.Horizontal, SortOrder = Enum.SortOrder.LayoutOrder })
 
-	-- Page header, shared by every tab
-	local pageTitle = make("TextLabel", win, { FontFace = SEMI, TextSize = 25, Position = UDim2.fromOffset(20, 66), Size = UDim2.new(1, -140, 0, 28) })
-	local pageHint = make("TextLabel", win, { TextSize = 14, TextColor3 = C.soft, Position = UDim2.fromOffset(20, 94), Size = UDim2.new(1, -140, 0, 18) })
-	local runBtn = round(make("TextButton", win, {
+	local runBtn = round(make("TextButton", head, {
 		FontFace = SEMI, TextSize = 15, TextColor3 = C.onAccent, BackgroundColor3 = C.accent, BackgroundTransparency = 0,
-		Size = UDim2.fromOffset(86, 36), Position = UDim2.new(1, -106, 0, 70),
+		Size = UDim2.fromOffset(72, 36), Position = UDim2.new(1, -122, 0, 10),
 	}), 18)
 	runBtn.MouseButton1Click:Connect(function() if S.running then stop() else start() end end)
 
@@ -1822,7 +1859,6 @@ local function buildMenu()
 			tabs[n].BackgroundTransparency, tabs[n].BackgroundColor3 = on and 0 or 1, on and C.accent or C.white
 			tabs[n].TextColor3 = on and C.onAccent or C.soft
 		end
-		pageTitle.Text = name
 		if name == "Quests" then refreshQuests() refreshSoon() elseif name == "Fields" then refreshFields() elseif name == "Auto" then refreshAuto() end
 	end
 	for i, name in ipairs({ "Status", "Auto", "Quests", "Fields", "Settings" }) do
@@ -1835,37 +1871,47 @@ local function buildMenu()
 		b.MouseButton1Click:Connect(function() showTab(name) end)
 
 		pages[name] = make("ScrollingFrame", win, {
-			Position = UDim2.fromOffset(18, 124), Size = UDim2.new(1, -28, 1, -140), BackgroundTransparency = 1,
-			ScrollBarThickness = 5, ScrollBarImageColor3 = C.white, ScrollBarImageTransparency = 0.82,
+			Position = UDim2.fromOffset(14, 64), Size = UDim2.new(1, -22, 1, -76), BackgroundTransparency = 1,
+			ScrollBarThickness = 4, ScrollBarImageColor3 = C.white, ScrollBarImageTransparency = 0.85,
 			CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
 		})
-		make("UIListLayout", pages[name], { Padding = UDim.new(0, 10), SortOrder = Enum.SortOrder.LayoutOrder })
+		make("UIListLayout", pages[name], { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder })
 		make("UIPadding", pages[name], { PaddingLeft = UDim.new(0, 2), PaddingTop = UDim.new(0, 2), PaddingBottom = UDim.new(0, 4) })
 	end
 
-	-- The dot with a count at the end of the island: green while running, click for the quests
-	local countBtn = round(make("TextButton", island, { Text = "", Size = UDim2.fromOffset(44, 36), LayoutOrder = 9 }), 18)
-	hoverable(countBtn)
-	local countDot = box(countBtn, C.good, 4, { Size = UDim2.fromOffset(7, 7), Position = UDim2.new(0, 11, 0.5, -3) })
-	local countText = make("TextLabel", countBtn, { FontFace = SEMI, Position = UDim2.fromOffset(24, 0), Size = UDim2.new(1, -24, 1, 0), TextTruncate = Enum.TextTruncate.None })
-	countBtn.MouseButton1Click:Connect(function() showTab("Quests") end)
+
 
 	-- Shared pieces
 	local FULL = UDim2.new(1, -12, 0, 0)
-	local function section(page, order, title)
-		make("TextLabel", page, { Text = title, FontFace = SEMI, TextSize = 17, Size = UDim2.new(1, -12, 0, 24), LayoutOrder = order })
-	end
 	local function card(page, order)
-		local c = box(page, C.panel, 16, { Size = FULL, AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = order })
-		outline(c)
+		local c = box(page, C.panel, 14, { Size = FULL, AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = order })
 		table.insert(glass, c)
 		make("UIPadding", c, { PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 4), PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 4) })
 		make("UIListLayout", c, { SortOrder = Enum.SortOrder.LayoutOrder })
 		return c
 	end
-	local function rule(row)
-		return make("Frame", row, { BackgroundColor3 = C.white, BackgroundTransparency = LINE, Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -24, 0, 1) })
+	-- A card under a title that opens and closes. `summary` is the short text on the right.
+	local summaries = {}
+	local function group(page, order, title, open, summary)
+		local b = round(make("TextButton", page, { Text = "", Size = UDim2.new(1, -12, 0, 40), LayoutOrder = order }), 12)
+		hoverable(b)
+		make("TextLabel", b, { Text = title, FontFace = SEMI, TextSize = 16, Position = UDim2.fromOffset(16, 0), Size = UDim2.new(0.6, 0, 1, 0) })
+		local side = make("TextLabel", b, { Text = "", TextSize = 14, TextColor3 = C.soft, Position = UDim2.new(0.6, 0, 0, 0), Size = UDim2.new(0.4, -40, 1, 0), TextXAlignment = Enum.TextXAlignment.Right })
+		local arrow = make("TextLabel", b, { Text = "›", TextSize = 22, TextColor3 = C.soft, Position = UDim2.new(1, -32, 0.5, -10), Size = UDim2.fromOffset(20, 20), TextXAlignment = Enum.TextXAlignment.Center })
+		local c = card(page, order + 1)
+		local function paint() c.Visible, arrow.Rotation = open, open and 90 or 0 end
+		b.MouseButton1Click:Connect(function() open = not open paint() end)
+		if summary then table.insert(summaries, function() side.Text = summary() end) end
+		paint()
+		return c
 	end
+	local function count(list, extra) -- how many switches are on
+		local n = 0
+		for _, key in ipairs(extra or {}) do if cfg[key] then n += 1 end end
+		for _ in pairs(list) do n += 1 end
+		return n > 0 and n .. " on" or "Off"
+	end
+
 	local function switch(row)
 		local track = box(row, C.raised, 12, { Size = UDim2.fromOffset(40, 24), AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0) })
 		local edge = outline(track, C.edge, 0, 1.5)
@@ -1878,49 +1924,64 @@ local function buildMenu()
 		end
 	end
 
-	-- Status page
-	local nowCard = card(pages.Status, 1)
-	local now = make("Frame", nowCard, { Size = UDim2.new(1, 0, 0, 60) })
-	local nowDot = box(now, C.good, 4, { Size = UDim2.fromOffset(8, 8), Position = UDim2.fromOffset(14, 18) })
-	local statusText = make("TextLabel", now, { FontFace = SEMI, TextSize = 16, Position = UDim2.fromOffset(32, 11), Size = UDim2.new(1, -44, 0, 20) })
-	local planText = make("TextLabel", now, { TextSize = 14, TextColor3 = C.soft, Position = UDim2.fromOffset(32, 32), Size = UDim2.new(1, -44, 0, 18) })
-	section(pages.Status, 2, "This session")
-	local statCard = card(pages.Status, 3)
+	-- Status page: what it is doing, three big numbers, then whatever has happened so far
 	local function short(n)
 		for _, u in ipairs({ { 1e12, "T" }, { 1e9, "B" }, { 1e6, "M" }, { 1e3, "K" } }) do
-			if n >= u[1] then return ("%.1f%s"):format(n / u[1], u[2]) end
+			if n >= u[1] then return (("%.1f"):format(n / u[1]):gsub("%.0$", "")) .. u[2] end
 		end
 		return tostring(math.floor(n))
 	end
-	local STATS = {
-		{ "Bag", function() return short(pollen()) .. " / " .. short(capacity()) end },
+	local now = make("Frame", card(pages.Status, 1), { Size = UDim2.new(1, 0, 0, 104) })
+	local nowDot = box(now, C.good, 4, { Size = UDim2.fromOffset(8, 8), Position = UDim2.fromOffset(14, 19) })
+	local statusText = make("TextLabel", now, { FontFace = SEMI, TextSize = 17, Position = UDim2.fromOffset(32, 12), Size = UDim2.new(1, -44, 0, 22) })
+	local planText = make("TextLabel", now, { TextSize = 14, TextColor3 = C.soft, Position = UDim2.fromOffset(32, 35), Size = UDim2.new(1, -44, 0, 18) })
+	make("TextLabel", now, { Text = "Bag", TextSize = 14, TextColor3 = C.soft, Position = UDim2.fromOffset(14, 64), Size = UDim2.fromOffset(80, 18) })
+	local bagText = make("TextLabel", now, { TextSize = 14, TextColor3 = C.soft, Position = UDim2.new(0.5, 0, 0, 64), Size = UDim2.new(0.5, -14, 0, 18), TextXAlignment = Enum.TextXAlignment.Right })
+	local bagBar = box(box(now, C.raised, 3, { Position = UDim2.fromOffset(14, 88), Size = UDim2.new(1, -28, 0, 6) }), C.accent, 3, { Size = UDim2.fromScale(0, 1) })
+
+	local BIG = {
 		{ "Honey made", function() return short(S.honey) end },
-		{ "Honey per hour", function() return S.active > 60 and short(S.honey / S.active * 3600) or "measuring" end },
-		{ "Saving for", function() return S.want and S.want.label .. ", " .. short(S.want.price) or "nothing" end },
-		{ "Bought", function() return #S.bought > 0 and #S.bought .. " (" .. S.bought[#S.bought] .. ")" or 0 end },
-		{ "Eggs hatched", function() return S.hatched end },
-		{ "Quests turned in", function() return #S.turnedIn end },
-		{ "Mobs beaten", function() S.kills = killTotal() - killsBefore return S.kills end },
-		{ "Items used", function() return S.used end },
-		{ "Stickers found", function() return S.stickers end },
-		{ "Free pickups", function() return #S.dispensed end },
-		{ "Trips", function() return S.trips end },
+		{ "Per hour", function() return S.active > 60 and short(S.honey / S.active * 3600) or "..." end },
 		{ "Running for", function() return ("%d:%02d:%02d"):format(S.active // 3600, S.active % 3600 // 60, S.active % 60) end },
 	}
-	for i, stat in ipairs(STATS) do
-		local row = make("Frame", statCard, { Size = UDim2.new(1, 0, 0, 34), LayoutOrder = i })
-		if i > 1 then rule(row) end
-		make("TextLabel", row, { Text = stat[1], TextColor3 = C.soft, Position = UDim2.fromOffset(12, 0), Size = UDim2.new(0.45, 0, 1, 0) })
-		stat.label = make("TextLabel", row, { FontFace = MONO, TextSize = 13, Position = UDim2.new(0.45, 0, 0, 0), Size = UDim2.new(0.55, -12, 1, 0), TextXAlignment = Enum.TextXAlignment.Right })
+	local bigCard = make("Frame", card(pages.Status, 2), { Size = UDim2.new(1, 0, 0, 62) })
+	for i, stat in ipairs(BIG) do
+		stat.label = make("TextLabel", bigCard, { FontFace = SEMI, TextSize = 20, Position = UDim2.new((i - 1) / 3, 14, 0, 9), Size = UDim2.new(1 / 3, -18, 0, 24) })
+		make("TextLabel", bigCard, { Text = stat[1], TextSize = 14, TextColor3 = C.soft, Position = UDim2.new((i - 1) / 3, 14, 0, 34), Size = UDim2.new(1 / 3, -18, 0, 18) })
 	end
+
+	-- Rows with nothing to tell stay hidden
+	local STATS = {
+		{ "Saving for", function() return S.want and S.want.label .. ", " .. short(S.want.price) or 0 end },
+		{ "Last bought", function() return S.bought[#S.bought] or 0 end },
+		{ "Quests turned in", function() return #S.turnedIn end },
+		{ "Eggs hatched", function() return S.hatched end },
+		{ "Mobs beaten", function() S.kills = killTotal() - killsBefore return S.kills end },
+		{ "Stickers found", function() return S.stickers end },
+		{ "Items used", function() return S.used end },
+		{ "Free pickups", function() return #S.dispensed end },
+		{ "Trips to the hive", function() return S.trips end },
+	}
+	local statCard = card(pages.Status, 3)
+	for i, stat in ipairs(STATS) do
+		stat.row = make("Frame", statCard, { Size = UDim2.new(1, 0, 0, 32), LayoutOrder = i })
+		make("TextLabel", stat.row, { Text = stat[1], TextColor3 = C.soft, Position = UDim2.fromOffset(14, 0), Size = UDim2.new(0.5, -14, 1, 0) })
+		stat.label = make("TextLabel", stat.row, { FontFace = MEDIUM, Position = UDim2.new(0.5, 0, 0, 0), Size = UDim2.new(0.5, -14, 1, 0), TextXAlignment = Enum.TextXAlignment.Right })
+	end
+
 	local keyHint = make("TextLabel", pages.Status, { TextSize = 14, TextColor3 = C.faint, Size = UDim2.new(1, -12, 0, 20), LayoutOrder = 4 })
 
 	-- Quests page: rows like Roster's account list, the switch includes or ignores a quest
 	local questCard, questRows = card(pages.Quests, 1), {}
-	local function faceColor(name)
-		local sum = 0
-		for i = 1, #name do sum += name:byte(i) end
-		return Color3.fromHex(FACES[sum % #FACES + 1])
+
+
+	-- "Collect 1,000,000 Pollen from the Clover Field." -> "1M Pollen from the Clover Field"
+	local function brief(text)
+		text = text:gsub("%d[%d,]*", function(n)
+			local v = tonumber((n:gsub(",", "")))
+			return v and v >= 10000 and short(v) or n
+		end)
+		return (text:gsub("^Collect (%d)", "%1"):gsub("%.$", ""))
 	end
 	function refreshQuests()
 		local live = {}
@@ -1928,24 +1989,24 @@ local function buildMenu()
 			live[q.name] = true
 			local row = questRows[q.name]
 			if not row then
-				local b = round(make("TextButton", questCard, { Size = UDim2.new(1, 0, 0, 58), Text = "" }), 12)
+				local b = round(make("TextButton", questCard, { Size = UDim2.new(1, 0, 0, 54), Text = "" }), 12)
 				hoverable(b)
 				local who = tostring(q.npc)
-				local face = box(b, faceColor(who), 16, { Size = UDim2.fromOffset(32, 32), Position = UDim2.fromOffset(12, 13) })
+				local face = box(b, Color3.fromHex("3A3A3A"), 17, { Size = UDim2.fromOffset(34, 34), Position = UDim2.fromOffset(12, 10) })
 				local ok, bear = pcall(function() return require(RS.Gui.QuestMenu.NPCIcons).Make(who) end)
 				if ok and bear then
-					bear.AnchorPoint, bear.Position, bear.Size = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5), UDim2.fromOffset(28, 28)
+					bear.AnchorPoint, bear.Position, bear.Size = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5), UDim2.fromOffset(30, 30)
 					bear.BackgroundTransparency, bear.Parent = 1, face
 				else
-					make("TextLabel", face, { Text = who:sub(1, 1), FontFace = SEMI, TextColor3 = C.onAccent, Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center })
+					make("TextLabel", face, { Text = who:sub(1, 1), FontFace = SEMI, Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center })
 				end
 				row = {
-					button = b, face = face, rule = rule(b), set = switch(b),
-					title = make("TextLabel", b, { FontFace = SEMI, Position = UDim2.fromOffset(56, 10), Size = UDim2.new(1, -190, 0, 19) }),
-					note = make("TextLabel", b, { FontFace = MONO, TextSize = 12, TextColor3 = C.soft, Position = UDim2.fromOffset(56, 30), Size = UDim2.new(1, -190, 0, 16) }),
-					dot = box(b, C.busy, 4, { Size = UDim2.fromOffset(7, 7), Position = UDim2.new(1, -124, 0.5, -3) }),
-					state = make("TextLabel", b, { TextSize = 14, TextColor3 = C.soft, Position = UDim2.new(1, -110, 0, 0), Size = UDim2.new(0, 52, 1, 0) }),
+					button = b, face = face, set = switch(b),
+					title = make("TextLabel", b, { FontFace = MEDIUM, Position = UDim2.fromOffset(58, 8), Size = UDim2.new(1, -176, 0, 19) }),
+					note = make("TextLabel", b, { TextSize = 14, TextColor3 = C.soft, Position = UDim2.fromOffset(58, 28), Size = UDim2.new(1, -176, 0, 17) }),
+					state = make("TextLabel", b, { TextSize = 14, TextColor3 = C.soft, Position = UDim2.new(1, -116, 0, 0), Size = UDim2.new(0, 52, 1, 0), TextXAlignment = Enum.TextXAlignment.Right }),
 				}
+
 				questRows[q.name] = row
 				b.MouseButton1Click:Connect(function()
 					cfg.off[q.name] = not cfg.off[q.name] and true or nil
@@ -1955,13 +2016,13 @@ local function buildMenu()
 				end)
 			end
 			local off, why = cfg.off[q.name], skipped(q.name)
-			row.button.LayoutOrder, row.rule.Visible = order, order > 1
+			row.button.LayoutOrder = order
 			row.title.Text = q.title
 			row.title.TextColor3 = off and C.faint or C.ink
 			row.face.BackgroundTransparency = off and 0.6 or 0
-			row.note.Text = q.done and (why or "Turn in to " .. tostring(q.npc)) or q.nextTask or ""
+			row.note.Text = q.done and (why or "Turn in to " .. tostring(q.npc)) or brief(q.nextTask or "")
 			row.state.Text = off and "Off" or q.done and (why and "Stuck" or "Ready") or math.floor(q.pct * 100) .. "%"
-			row.dot.BackgroundColor3 = off and C.edge or q.done and (why and C.attention or C.good) or C.busy
+			row.state.TextColor3 = not off and q.done and (why and C.attention or C.good) or C.soft
 			row.set(not off)
 		end
 		for name, row in pairs(questRows) do
@@ -1970,8 +2031,7 @@ local function buildMenu()
 	end
 
 	-- Below the quests: where wanted items come from, then what the next quests will need
-	section(pages.Quests, 2, "Items to get")
-	local soonCard, soonRows = card(pages.Quests, 3), {}
+	local soonCard, soonRows = group(pages.Quests, 2, "Items to get", true), {}
 	local function itemName(name)
 		local def = EggTypes.Get(name)
 		return def and (def.PluralDisplayName or def.DisplayName) or name
@@ -2004,13 +2064,12 @@ local function buildMenu()
 		for i = 1, math.max(#list, #soonRows) do
 			local row, e = soonRows[i], list[i]
 			if not row then
-				local f = make("Frame", soonCard, { Size = UDim2.new(1, 0, 0, 52), LayoutOrder = i })
-				if i > 1 then rule(f) end
+				local f = make("Frame", soonCard, { Size = UDim2.new(1, 0, 0, 48), LayoutOrder = i })
 				row = {
 					frame = f,
-					name = make("TextLabel", f, { FontFace = MEDIUM, Position = UDim2.fromOffset(12, 8), Size = UDim2.new(1, -124, 0, 18) }),
-					note = make("TextLabel", f, { TextSize = 14, TextColor3 = C.soft, Position = UDim2.fromOffset(12, 27), Size = UDim2.new(1, -24, 0, 17) }),
-					count = make("TextLabel", f, { FontFace = MONO, TextSize = 13, Position = UDim2.new(1, -112, 0, 8), Size = UDim2.fromOffset(100, 18), TextXAlignment = Enum.TextXAlignment.Right }),
+					name = make("TextLabel", f, { FontFace = MEDIUM, Position = UDim2.fromOffset(14, 6), Size = UDim2.new(1, -128, 0, 18) }),
+					note = make("TextLabel", f, { TextSize = 14, TextColor3 = C.soft, Position = UDim2.fromOffset(14, 25), Size = UDim2.new(1, -28, 0, 17) }),
+					count = make("TextLabel", f, { TextSize = 14, TextColor3 = C.soft, Position = UDim2.new(1, -114, 0, 6), Size = UDim2.fromOffset(100, 18), TextXAlignment = Enum.TextXAlignment.Right }),
 				}
 				soonRows[i] = row
 			end
@@ -2021,21 +2080,20 @@ local function buildMenu()
 
 	-- Fields page: two columns of tiles, one can be picked
 	local grid = make("Frame", pages.Fields, { Size = FULL, AutomaticSize = Enum.AutomaticSize.Y })
-	make("UIGridLayout", grid, { CellSize = UDim2.new(0.5, -5, 0, 58), CellPadding = UDim2.fromOffset(8, 8), SortOrder = Enum.SortOrder.LayoutOrder })
+	make("UIGridLayout", grid, { CellSize = UDim2.new(0.5, -5, 0, 52), CellPadding = UDim2.fromOffset(8, 8), SortOrder = Enum.SortOrder.LayoutOrder })
 	make("UIPadding", grid, { PaddingLeft = UDim.new(0, 1), PaddingTop = UDim.new(0, 1), PaddingBottom = UDim.new(0, 1) })
 	local tiles = {}
 	function refreshFields()
 		for name, t in pairs(tiles) do
 			local on = cfg.field == name
 			t.paint()
-			t.edge.Color, t.edge.Transparency = on and C.edge or C.white, on and 0 or LINE
-			t.box.BackgroundColor3 = on and C.accent or C.field
-			t.boxEdge.Enabled, t.mark.Visible = not on, on
+			t.edge.Color, t.edge.Enabled = C.accent, on
 			if name == "" then
 				t.note.Text = "Best for your quests"
 			else
 				local _, helps = scoreField(t.zone, S.quests)
-				local why = skipped(name)
+				local mob = X.guarded(t.zone)
+				local why = mob and mob .. " is too strong" or skipped(name)
 				t.note.Text = why and why:sub(1, 1):upper() .. why:sub(2) or helps > 0 and "Helps " .. helps .. (helps == 1 and " task" or " tasks") or "No quest needs it"
 				t.note.TextColor3 = why and C.attention or helps > 0 and C.soft or C.faint
 			end
@@ -2043,14 +2101,13 @@ local function buildMenu()
 	end
 	local function addField(name, label, zone, order)
 		local b = round(make("TextButton", grid, { Text = "", LayoutOrder = order }), 12)
-		local paint = hoverable(b, function() return cfg.field == name and PICKED or 1 end)
-		local tick = box(b, C.field, 6, { Size = UDim2.fromOffset(20, 20), Position = UDim2.new(0, 12, 0.5, -10) })
+		local paint = hoverable(b, function() return cfg.field == name and PICKED or 0.96 end)
 		tiles[name] = {
-			paint = paint, zone = zone, edge = outline(b), box = tick, boxEdge = outline(tick, C.edge, 0, 1.5),
-			mark = box(tick, C.onAccent, 4, { Size = UDim2.fromOffset(8, 8), Position = UDim2.fromOffset(6, 6) }),
-			note = make("TextLabel", b, { TextSize = 13, TextColor3 = C.soft, Position = UDim2.fromOffset(43, 30), Size = UDim2.new(1, -49, 0, 16) }),
+			paint = paint, zone = zone, edge = outline(b, C.accent, 0, 1.5),
+			note = make("TextLabel", b, { TextSize = 13, TextColor3 = C.soft, Position = UDim2.fromOffset(14, 27), Size = UDim2.new(1, -24, 0, 16) }),
 		}
-		make("TextLabel", b, { Text = label, FontFace = SEMI, Position = UDim2.fromOffset(43, 11), Size = UDim2.new(1, -49, 0, 18) })
+		make("TextLabel", b, { Text = label, FontFace = MEDIUM, Position = UDim2.fromOffset(14, 8), Size = UDim2.new(1, -24, 0, 18) })
+
 		b.MouseButton1Click:Connect(function()
 			if name ~= "" then S.skips[name] = nil end
 			cfg.field, S.replan = name, true
@@ -2064,11 +2121,10 @@ local function buildMenu()
 	-- Rows used by the Auto and Settings pages
 	local settingRefresh = {}
 	local function setting(parent, order, label, note)
-		local b = round(make("TextButton", parent, { Text = "", Size = UDim2.new(1, 0, 0, 58), LayoutOrder = order }), 12)
+		local b = round(make("TextButton", parent, { Text = "", Size = UDim2.new(1, 0, 0, 50), LayoutOrder = order }), 12)
 		hoverable(b)
-		if order > 1 then rule(b) end
-		make("TextLabel", b, { Text = label, FontFace = MEDIUM, Position = UDim2.fromOffset(12, 11), Size = UDim2.new(1, -120, 0, 18) })
-		local hint = make("TextLabel", b, { Text = note, TextSize = 14, TextColor3 = C.soft, Position = UDim2.fromOffset(12, 30), Size = UDim2.new(1, -120, 0, 17) })
+		make("TextLabel", b, { Text = label, FontFace = MEDIUM, Position = UDim2.fromOffset(12, 7), Size = UDim2.new(1, -120, 0, 18) })
+		local hint = make("TextLabel", b, { Text = note, TextSize = 14, TextColor3 = C.soft, Position = UDim2.fromOffset(12, 26), Size = UDim2.new(1, -120, 0, 17) })
 		return b, hint
 	end
 	local function toggle(parent, order, key, label, note)
@@ -2093,8 +2149,9 @@ local function buildMenu()
 	end
 
 	-- Auto page: every switch, all off to begin with
-	section(pages.Auto, 1, "Quests and fields")
-	local questSet = card(pages.Auto, 2)
+	local questSet = group(pages.Auto, 1, "Quests and fields", true, function()
+		return count({}, { "farm", "tokens", "turnIn", "acceptNew", "dispensers", "chase", "lookAhead", "stickers" })
+	end)
 	toggle(questSet, 1, "farm", "Collect pollen", "Walks to the field your quests need.")
 	toggle(questSet, 2, "tokens", "Grab tokens", "Picks up tokens while in a field.")
 	toggle(questSet, 3, "turnIn", "Turn in quests", "Walks to the bear when one is done.")
@@ -2108,8 +2165,7 @@ local function buildMenu()
 	choice(questSet, 10, "Go home at", "How full the bag gets first.", function() return cfg.bag .. "%" end,
 		function() cfg.bag = cfg.bag <= 50 and 100 or cfg.bag - 25 end)
 
-	section(pages.Auto, 3, "Auto kill")
-	local mobSet, mobRows = card(pages.Auto, 4), {}
+	local mobSet, mobRows = group(pages.Auto, 3, "Auto kill", false, function() return count(cfg.mobs) end), {}
 	local function clock(s) return ("%d:%02d"):format(s // 60, s % 60) end
 	local function mobState(kind)
 		local ready, soonest, why, weak = 0, nil, nil, nil
@@ -2126,7 +2182,7 @@ local function buildMenu()
 				elseif not soonest or left < soonest then soonest = left end
 			end
 		end
-		return ready > 0 and ready .. " ready" or soonest and "back in " .. clock(math.ceil(soonest)) or why or weak and ("too strong, you %d vs %d"):format(weak[1], weak[2]) or "none here"
+		return ready > 0 and ready .. " ready" or soonest and "Back in " .. clock(math.ceil(soonest)) or why or weak and ("Too strong, you %d vs %d"):format(weak[1], weak[2]) or "None here"
 	end
 	for i, m in ipairs(MOBS) do
 		local kind = m[1]
@@ -2143,8 +2199,7 @@ local function buildMenu()
 	choice(mobSet, #MOBS + 1, "Run away at", "Health left when it goes to rest.", function() return cfg.retreat .. "%" end,
 		function() cfg.retreat = cfg.retreat >= 70 and 30 or cfg.retreat + 10 end)
 
-	section(pages.Auto, 5, "Use items")
-	local itemSet, itemRows = card(pages.Auto, 6), {}
+	local itemSet, itemRows = group(pages.Auto, 5, "Use items", false, function() return count(cfg.items, { "questItems", "feed" }) end), {}
 	choice(itemSet, 1, "Use each one every", "Longer if the item has its own cooldown.", function() return cfg.itemEvery < 60 and cfg.itemEvery .. " sec" or cfg.itemEvery // 60 .. " min" end,
 		function() cfg.itemEvery = ({ [30] = 60, [60] = 120, [120] = 300, [300] = 600 })[cfg.itemEvery] or 30 end)
 	choice(itemSet, 2, "Always keep", "Never uses the last few of anything.", function() return tostring(cfg.itemKeep) end,
@@ -2168,7 +2223,7 @@ local function buildMenu()
 	function refreshAuto()
 		for kind, row in pairs(mobRows) do
 			row.set(cfg.mobs[kind] == true)
-			row.note.Text = mobState(kind) .. ". " .. row.about
+			row.note.Text = mobState(kind) .. ". " .. row.about .. "."
 		end
 		for name, row in pairs(itemRows) do
 			local n = itemCount(name)
@@ -2179,8 +2234,9 @@ local function buildMenu()
 	end
 	table.insert(settingRefresh, function() refreshAuto() end)
 
-	section(pages.Auto, 7, "Shopping and eggs")
-	local shopSet = card(pages.Auto, 8)
+	local shopSet = group(pages.Auto, 7, "Shopping and eggs", false, function()
+		return count({}, { "buyGear", "buyEggs", "hatch", "hatchSpecial" })
+	end)
 	toggle(shopSet, 1, "buyGear", "Buy better gear", "Speed, bags, tools, glider and hive slots.")
 	toggle(shopSet, 2, "buyEggs", "Buy eggs", "Basic eggs while the hive has room.")
 	toggle(shopSet, 3, "hatch", "Hatch basic eggs", "Puts them in empty slots.")
@@ -2206,8 +2262,7 @@ local function buildMenu()
 		applyLook()
 	end
 
-	section(pages.Settings, 1, "Configurations")
-	local configSet, configRows = card(pages.Settings, 2), {}
+	local configSet, configRows = group(pages.Settings, 1, "Configurations", true, function() return cfg.config end), {}
 	local newRow = make("Frame", configSet, { Size = UDim2.new(1, 0, 0, 54), LayoutOrder = 1 })
 	local nameBox = round(make("TextBox", newRow, {
 		Text = "", PlaceholderText = "Name this setup", PlaceholderColor3 = C.faint, FontFace = BODY, TextSize = 15, TextColor3 = C.ink,
@@ -2263,22 +2318,20 @@ local function buildMenu()
 	saveBtn.MouseButton1Click:Connect(saveConfig)
 	choice(configSet, 100, "Everything off", "Turns off every switch in Auto.", function() return "Turn off" end, function() useConfig({}, "") end)
 
-	section(pages.Settings, 7, "Other")
-	local otherSet = card(pages.Settings, 8)
+	local otherSet = group(pages.Settings, 11, "Other", false)
 	toggle(otherSet, 1, "showPath", "Show path", "Draws a line along the route.")
 	choice(otherSet, 2, "Try skipped things again", "Clears stuck fields, quests and mobs.", function() return "Reset" end, function() table.clear(S.skips) end)
 	-- Look
-	local function moveTo(x, y)
-		local s, area = winScale.Scale, gui.AbsoluteSize
-		win.Position = UDim2.new(0, math.clamp(x, 0, math.max(0, area.X - W * s)), 1, math.clamp(y, math.min(0, H * s - area.Y), 0))
+	local function place()
+		moveTo(win, tonumber(cfg.pos.x) or 14, tonumber(cfg.pos.y) or -14)
+		placePill()
 	end
-	local function place() moveTo(tonumber(cfg.pos.x) or 14, tonumber(cfg.pos.y) or -14) end
 	gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(place)
 	function applyLook()
 		C.accent = Color3.fromHex(cfg.accent)
 		winScale.Scale, pillScale.Scale = scale * cfg.size / 100, scale * cfg.size / 100
 		for _, g in ipairs(glass) do g.BackgroundTransparency = cfg.glass / 100 end
-		runBtn.BackgroundColor3 = C.accent
+		runBtn.BackgroundColor3, bagBar.BackgroundColor3 = C.accent, C.accent
 		for _, seg in ipairs(segments) do seg.Color = Color3.fromHex(cfg.lineColor) end
 		for _, f in ipairs(settingRefresh) do f() end
 		refreshQuests()
@@ -2290,7 +2343,6 @@ local function buildMenu()
 	local SWATCHES = { "F5F5F5", "7AB0FF", "5EE0C1", "4ADE80", "C8F04B", "F5B731", "FB9A5B", "FF8FB3", "B69CFF" }
 	local function colors(parent, order, key, label)
 		local row = make("Frame", parent, { Size = UDim2.new(1, 0, 0, 78), LayoutOrder = order })
-		if order > 1 then rule(row) end
 		make("TextLabel", row, { Text = label, FontFace = MEDIUM, Position = UDim2.fromOffset(12, 10), Size = UDim2.new(1, -24, 0, 18) })
 		local rings = {}
 		for i, hex in ipairs(SWATCHES) do
@@ -2311,8 +2363,7 @@ local function buildMenu()
 		applyLook()
 	end
 
-	section(pages.Settings, 9, "Customize")
-	local lookSet = card(pages.Settings, 10)
+	local lookSet = group(pages.Settings, 3, "Look", false)
 	colors(lookSet, 1, "accent", "Menu color")
 	colors(lookSet, 2, "lineColor", "Path color")
 	choice(lookSet, 3, "Path width", "How thick the line on the ground is.", function() return ({ [20] = "Thin", [45] = "Normal", [90] = "Thick" })[cfg.lineWidth] or "Custom" end,
@@ -2322,7 +2373,7 @@ local function buildMenu()
 	choice(lookSet, 5, "See-through", "Lets the game show behind the menu.", function() return cfg.glass == 0 and "Off" or cfg.glass .. "%" end,
 		function() cycleThrough("glass", { 0, 15, 30, 45, 60 }) end)
 	choice(lookSet, 6, "Default look", "Puts colors, size and position back.", function() return "Reset" end, function()
-		cfg.accent, cfg.lineColor, cfg.lineWidth, cfg.size, cfg.glass, cfg.pos = "F5F5F5", "F5B731", 45, 100, 0, {}
+		cfg.accent, cfg.lineColor, cfg.lineWidth, cfg.size, cfg.glass, cfg.pos, cfg.pill = "F5F5F5", "F5B731", 45, 100, 0, {}, {}
 		applyLook()
 	end)
 
@@ -2345,8 +2396,7 @@ local function buildMenu()
 	local TAKEN = { W = true, A = true, S = true, D = true, E = true, Space = true, Up = true, Down = true, Left = true, Right = true, Slash = true }
 	local binding, boundAt = nil, 0
 	local function keyName(k) return k == "" and "Not set" or (k:gsub("(%l)(%u)", "%1 %2")) end
-	section(pages.Settings, 11, "Keybinds")
-	local keySet = card(pages.Settings, 12)
+	local keySet = group(pages.Settings, 5, "Keybinds", false)
 	local function keybind(order, id, label, note)
 		local b = setting(keySet, order, label, note)
 		local tag = box(b, C.raised, 15, { Size = UDim2.fromOffset(104, 30), AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0) })
@@ -2363,11 +2413,12 @@ local function buildMenu()
 		end)
 	end
 	keybind(1, "toggle", "Start or stop", "Same as the button at the top.")
-	keybind(2, "menu", "Show or hide menu", "Shrinks it to a small pill.")
+	keybind(2, "menu", "Show or hide menu", "Shrinks it to a small bar.")
 	keybind(3, "home", "Make honey now", "Goes to the hive before the bag is full.")
 	keybind(4, "skip", "Skip this field", "Leaves it alone for 10 minutes.")
 	keybind(5, "path", "Show or hide path", "Turns the line on and off.")
-	local bindHelp = make("TextLabel", pages.Settings, { TextSize = 14, TextColor3 = C.faint, Size = UDim2.new(1, -12, 0, 20), LayoutOrder = 13 })
+	local bindHelp = make("TextLabel", keySet, { TextSize = 14, TextColor3 = C.faint, Size = UDim2.new(1, 0, 0, 30), LayoutOrder = 13 })
+	make("UIPadding", bindHelp, { PaddingLeft = UDim.new(0, 12) })
 	local HELP = "Click one, then press a key. Backspace clears it, Escape cancels."
 	table.insert(settingRefresh, function()
 		bindHelp.Text = HELP
@@ -2387,31 +2438,6 @@ local function buildMenu()
 		for _, f in ipairs(settingRefresh) do f() end
 	end
 
-	-- Dragging
-	local conns = {}
-	do
-		local from, origin
-		head.InputBegan:Connect(function(i)
-			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-				from, origin = i.Position, win.Position
-			end
-		end)
-		table.insert(conns, UIS.InputChanged:Connect(function(i)
-			if from and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
-				local d = i.Position - from
-				moveTo(origin.X.Offset + d.X, origin.Y.Offset + d.Y)
-			end
-		end))
-		table.insert(conns, UIS.InputEnded:Connect(function(i)
-			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-				if from then
-					from = nil
-					cfg.pos = { x = win.Position.X.Offset, y = win.Position.Y.Offset }
-					save()
-				end
-			end
-		end))
-	end
 	table.insert(conns, UIS.InputBegan:Connect(function(input, typing)
 		if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
 		local key = input.KeyCode.Name
@@ -2445,21 +2471,25 @@ local function buildMenu()
 	end))
 
 	local function refreshStatus()
-		local ready = 0
-		for _, q in ipairs(S.quests) do if q.done then ready += 1 end end
-		local dot = S.running and C.good or C.edge
-		nowDot.BackgroundColor3, countDot.BackgroundColor3, pillDot.BackgroundColor3 = dot, dot, dot
-		countText.Text = tostring(#S.quests)
+		nowDot.BackgroundColor3 = S.running and C.good or C.edge
+		pillDot.BackgroundColor3 = nowDot.BackgroundColor3
 		runBtn.Text = S.running and "Stop" or "Start"
-		pageHint.Text = current == "Status" and (S.running and "Running" or "Stopped")
-			or current == "Auto" and (anythingOn() and "Pick what it does for you" or "Everything is off")
-			or current == "Quests" and #S.quests .. " active, " .. ready .. " done"
-			or current == "Fields" and "Pick one, or leave it automatic" or "Saved on this PC"
-
 		statusText.Text = S.status:sub(1, 1):upper() .. S.status:sub(2)
 		planText.Text = S.plan.only and "Finishing " .. S.plan.only
 			or S.plan.field and S.plan.field .. " helps " .. S.plan.helps .. (S.plan.helps == 1 and " task" or " tasks") or "Choosing what to do"
-		for _, stat in ipairs(STATS) do stat.label.Text = tostring(stat[2]()) end
+		bagText.Text = short(pollen()) .. " / " .. short(capacity())
+		pillText.Text = statusText.Text
+		pillNote.Text = S.running and "Bag " .. math.floor(pollen() / math.max(1, capacity()) * 100) .. "%, " .. short(S.honey) .. " honey made" or "Click to open"
+		bagBar.Size = UDim2.fromScale(math.clamp(pollen() / math.max(1, capacity()), 0, 1), 1)
+		for _, stat in ipairs(BIG) do stat.label.Text = stat[2]() end
+		local any = false
+		for _, stat in ipairs(STATS) do
+			local v = stat[2]()
+			stat.row.Visible, stat.label.Text = v ~= 0, tostring(v)
+			any = any or v ~= 0
+		end
+		statCard.Visible = any
+		for _, f in ipairs(summaries) do f() end
 	end
 
 	applyLook()
