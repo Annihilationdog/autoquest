@@ -20,7 +20,7 @@ env.AutoQuestSkips = env.AutoQuestSkips or {}
 
 local S = {
 	alive = true, running = false, working = false, replan = false,
-	status = "ready", plan = {}, quests = {}, log = {},
+	status = "ready", plan = {}, doing = {}, quests = {}, log = {},
 	trips = 0, stickers = 0, turnedIn = {}, dispensed = {}, bought = {}, hatched = 0, kills = 0, used = 0, honey = 0, active = 0, skips = env.AutoQuestSkips,
 }
 env.AutoQuest = S
@@ -377,7 +377,8 @@ local function readQuests()
 	for _, a in ipairs(stats.Quests.Active) do
 		local def = Quests:Get(a.Name)
 		local ok, prog = pcall(function() return Quests:GetProgression(def.Tasks, stats, a.StartValues) end)
-		if def and ok then
+		-- Hidden quests are retired ones left over in the save. The game does not list them or let them be turned in.
+		if def and ok and not def.Hidden then
 			local finished, sum, nextTask = 0, 0, nil
 			for i, t in ipairs(def.Tasks) do
 				local f = prog[i] and prog[i][1] or 0
@@ -482,7 +483,7 @@ function X.upcoming()
 		if type(name) ~= "string" or active[name] or Quests:FlaggedComplete(name, stats) then return false end
 		local def = Quests:Get(name)
 		local ends = def and def.Expiration
-		if not def or type(ends) == "number" and ends <= now or timed and type(ends) ~= "number" then return false end
+		if not def or def.Hidden or type(ends) == "number" and ends <= now or timed and type(ends) ~= "number" then return false end
 		local title = type(def.DisplayName) == "string" and def.DisplayName or name
 		for _, t in ipairs(def.Tasks) do
 			local pack = t.Type == "Obtain To Give" and t.Pack
@@ -524,10 +525,10 @@ end
 -- Sum over unfinished tasks of the share of the remainder that one bag would finish.
 local function scoreField(zone, quests)
 	local wanted, weight = X.wanted(S.quests), {}
-	local total, helps = 0, 0
+	local total, helps, on = 0, 0, {}
 	local colours = zoneNumber(zone, "Red") + zoneNumber(zone, "Blue") + zoneNumber(zone, "White")
 	local treat = zone:FindFirstChild("PrimaryTreat")
-	for q, t, have, need in todo(quests) do
+	for q, t, have, need, i in todo(quests) do
 		local gain = 0
 		if t.Type == "Collect Pollen" and (not t.Zone or t.Zone == zone.Name) then
 			gain = capacity() * (t.Color and zoneNumber(zone, t.Color) / math.max(colours, 0.01) or 1)
@@ -537,7 +538,10 @@ local function scoreField(zone, quests)
 			gain = 1
 		end
 		if gain > 0 then
-			weight[q] = weight[q] or X.weight(q, wanted)
+			if not weight[q] then
+				weight[q] = X.weight(q, wanted)
+				table.insert(on, { name = q.name, step = i })
+			end
 			total += math.min(1, gain / math.max(1, need - have)) * weight[q]
 			helps += 1
 		end
@@ -545,7 +549,7 @@ local function scoreField(zone, quests)
 	-- A small nudge towards fields that drop something a later quest will need
 	if treat and cfg.lookAhead and cfg.mode == "most" and (Stats:Get().Eggs[treat.Value] or 0) < X.reserve(treat.Value) then total += 0.1 end
 	if treat and X.short[treat.Value] and cfg.mode == "most" then total += 0.1 end -- same for the next upgrade
-	return total, helps
+	return total, helps, on
 end
 
 local function bestField(quests, from)
@@ -933,16 +937,18 @@ end
 local function spotKey(kind, pos) return ("%s %d %d"):format(kind, pos.X // 4, pos.Z // 4) end
 
 -- Colours of petals that unfinished tasks want ("Any" for all), or nil when no quest needs blooms
+-- Second result: the quests that want them
 function X.petalNeed()
-	local need
-	for _, t in todo(S.quests) do
+	local need, on = nil, {}
+	for q, t, _, _, i in todo(S.quests) do
 		local tag = type(t.Tag) == "table" and t.Tag or {}
 		if tag[1] == "Petals" and tag[2] == "Caught" or tag[1] == "Blooms" then
 			need = need or {}
 			need[tag[1] == "Petals" and X.petals[tag[3]] and tag[3] or "Any"] = true
+			table.insert(on, { name = q.name, step = i })
 		end
 	end
-	return need
+	return need, on
 end
 
 -- A bloom's countdown in seconds, and how much it still takes to pop it
@@ -1305,6 +1311,7 @@ function X.askBear(quests)
 	local ok, _, state = pcall(function() return Quests:GetPoolState(X.POOL, Stats:Get()) end)
 	local npc = workspace.NPCs:FindFirstChild("Brown Bear")
 	if not ok or state ~= "New" or not npc then return false end
+	S.doing = {}
 	say("asking Brown Bear for a quest")
 	if walkTo(above(npc.Platform), 7) then talk(npc) end
 	if S.running and not S.replan then skip("ask Brown Bear", "asked", 120) end
@@ -1555,7 +1562,7 @@ local function questItem(quests)
 			if how == "jelly" and not weakestBee("Basic") then how = nil end
 			if name == "Micro-Converter" and pollen() <= 0 then how = nil end
 			if how and amount > 0 and not skipped("item " .. name) and not (how ~= "field" and skipped("feeding")) then
-				return { key = key, name = name, amount = amount, how = how, title = q.title }
+				return { key = key, name = name, amount = amount, how = how, title = q.title, quest = q.name, step = i }
 			end
 		end
 	end
@@ -1618,6 +1625,9 @@ local function rest(message)
 	end
 end
 
+-- Remember which quests the next action is for. Going home keeps the last ones, since that bag is for them.
+local function focus(list) S.doing = list or {} end
+
 local function cycle()
 	S.replan = false
 	if not anythingOn() and not S.goHome then
@@ -1642,44 +1652,47 @@ local function cycle()
 	local quests = readQuests()
 	if cfg.turnIn then
 		for _, q in ipairs(quests) do
-			if q.done and not cfg.off[q.name] and not skipped(q.name) then turnIn(q) return end
+			if q.done and not cfg.off[q.name] and not skipped(q.name) then focus({ { name = q.name } }) turnIn(q) return end
 		end
 	end
 	if X.askBear(quests) then return end
 	local egg = not skipped("hatching") and eggToHatch()
 	local cell = egg and emptyCell()
-	if cell then hatch(home, cell, egg) return end
+	if cell then focus() hatch(home, cell, egg) return end
 	local job = cfg.questItems and questItem(quests)
-	if job then useQuestItem(home, job) return end
-	if X.jellyReady() then X.useJelly(home) return end
-	if cfg.feed and spare("Treat") > 0 and not skipped("feeding") then giveBee(home, "Treat", spare("Treat")) return end
+	if job then focus({ { name = job.quest, step = job.step } }) useQuestItem(home, job) return end
+	if X.jellyReady() then focus() X.useJelly(home) return end
+	if cfg.feed and spare("Treat") > 0 and not skipped("feeding") then focus() giveBee(home, "Treat", spare("Treat")) return end
 	local want = nextPurchase()
 	S.want = want
-	if want and want.price <= honeyNow() then buy(want) return end
+	if want and want.price <= honeyNow() then focus() buy(want) return end
 	if cfg.dispensers then
 		local toy = readyDispenser()
-		if toy then useDispenser(toy) return end
+		if toy then focus() useDispenser(toy) return end
 	end
 
 	local sticker = X.nextSticker()
-	if sticker then X.takeSticker(sticker) return end
+	if sticker then focus() X.takeSticker(sticker) return end
 	local bloom = X.nextBloom()
-	if bloom then X.popBloom(bloom) return end
+	if bloom then focus(select(2, X.petalNeed())) X.popBloom(bloom) return end
 	local mob = readySpawner()
-	if mob then hunt(home, mob) return end
+	if mob then focus() hunt(home, mob) return end
 	if not cfg.farm then
+		focus()
 		local h = body()
 		local hurt = next(cfg.mobs) and h and h.Health < h.MaxHealth * 0.8
 		rest(hurt and "healing before the next hunt" or "waiting for something to do")
 		return
 	end
 
-	local zone, helps, only = pickField(quests, above(home.Platform))
+	local zone = pickField(quests, above(home.Platform))
 	if not zone then
+		focus()
 		rest("nothing to walk to right now, checking again soon")
 		return
 	end
-	S.plan = { field = zone.Name, helps = helps, only = only }
+	S.plan = { field = zone.Name }
+	focus(select(3, scoreField(zone, quests)))
 	say("walking to " .. zone.Name)
 	if walkTo(zone.Position + Vector3.new(0, 4, 0), 14) then
 		fails[zone.Name] = nil
@@ -1853,9 +1866,9 @@ local function buildMenu()
 	outline(win)
 	local glass = { win } -- surfaces that follow the see-through setting
 
-	-- The small version: what it is doing now and how full the bag is. Drag it anywhere, click to open the menu.
+	-- The small version: what it is doing, for which quest, and how full the bag is. Drag it anywhere, click to open the menu.
 	local pill = round(make("TextButton", gui, {
-		Size = UDim2.fromOffset(250, 52), AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 14, 1, -14), Visible = false,
+		Size = UDim2.fromOffset(270, 62), AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 14, 1, -14), Visible = false,
 		BackgroundColor3 = C.ground, BackgroundTransparency = 0, Text = "",
 	}), 16)
 	table.insert(glass, pill)
@@ -1864,6 +1877,7 @@ local function buildMenu()
 	local pillDot = box(pill, C.good, 4, { Size = UDim2.fromOffset(8, 8), Position = UDim2.fromOffset(16, 14) })
 	local pillText = make("TextLabel", pill, { FontFace = SEMI, Position = UDim2.fromOffset(34, 8), Size = UDim2.new(1, -48, 0, 19) })
 	local pillNote = make("TextLabel", pill, { TextSize = 13, TextColor3 = C.soft, Position = UDim2.fromOffset(34, 27), Size = UDim2.new(1, -48, 0, 16) })
+	local pillBar = box(box(pill, C.raised, 2, { Position = UDim2.fromOffset(34, 49), Size = UDim2.new(1, -50, 0, 4) }), C.accent, 2, { Size = UDim2.fromScale(0, 1) })
 
 	-- Puts the window or the pill at a spot, always fully on screen
 	local function moveTo(frame, x, y)
@@ -2014,20 +2028,82 @@ local function buildMenu()
 		end
 		return tostring(math.floor(n))
 	end
-	local now = make("Frame", card(pages.Status, 1), { Size = UDim2.new(1, 0, 0, 104) })
+	-- "Collect 1,000,000 Pollen from the Clover Field." -> "1M Pollen from the Clover Field"
+	local function brief(text)
+		text = text:gsub("%d[%d,]*", function(n)
+			local v = tonumber((n:gsub(",", "")))
+			return v and v >= 10000 and short(v) or n
+		end)
+		return (text:gsub("^Collect (%d)", "%1"):gsub("%.$", ""))
+	end
+	local function bearFace(parent, who)
+		local face = box(parent, Color3.fromHex("3A3A3A"), 17, { Size = UDim2.fromOffset(34, 34), Position = UDim2.fromOffset(12, 10) })
+		local ok, bear = pcall(function() return require(RS.Gui.QuestMenu.NPCIcons).Make(who) end)
+		if ok and bear then
+			bear.AnchorPoint, bear.Position, bear.Size = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5), UDim2.fromOffset(30, 30)
+			bear.BackgroundTransparency, bear.Parent = 1, face
+		else
+			make("TextLabel", face, { Text = who:sub(1, 1), FontFace = SEMI, Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center })
+		end
+		return face
+	end
+	-- Quests being worked on that are still there: { quest, step, text, progress }
+	local function working()
+		local out = {}
+		for _, d in ipairs(S.running and S.doing or {}) do
+			for _, q in ipairs(S.quests) do
+				if q.name == d.name then
+					local p = d.step and q.progress[d.step]
+					table.insert(out, {
+						quest = q, text = d.step and brief(taskText(q.tasks[d.step])) or "Turning it in to " .. tostring(q.npc),
+						progress = p and tonumber(p[2]) and tonumber(p[3]) and short(p[2]) .. " / " .. short(p[3]) or "",
+					})
+				end
+			end
+		end
+		return out
+	end
+
+	local now = make("Frame", card(pages.Status, 1), { Size = UDim2.new(1, 0, 0, 82) })
 	local nowDot = box(now, C.good, 4, { Size = UDim2.fromOffset(8, 8), Position = UDim2.fromOffset(14, 19) })
 	local statusText = make("TextLabel", now, { FontFace = SEMI, TextSize = 17, Position = UDim2.fromOffset(32, 12), Size = UDim2.new(1, -44, 0, 22) })
-	local planText = make("TextLabel", now, { TextSize = 14, TextColor3 = C.soft, Position = UDim2.fromOffset(32, 35), Size = UDim2.new(1, -44, 0, 18) })
-	make("TextLabel", now, { Text = "Bag", TextSize = 14, TextColor3 = C.soft, Position = UDim2.fromOffset(14, 64), Size = UDim2.fromOffset(80, 18) })
-	local bagText = make("TextLabel", now, { TextSize = 14, TextColor3 = C.soft, Position = UDim2.new(0.5, 0, 0, 64), Size = UDim2.new(0.5, -14, 0, 18), TextXAlignment = Enum.TextXAlignment.Right })
-	local bagBar = box(box(now, C.raised, 3, { Position = UDim2.fromOffset(14, 88), Size = UDim2.new(1, -28, 0, 6) }), C.accent, 3, { Size = UDim2.fromScale(0, 1) })
+	make("TextLabel", now, { Text = "Bag", TextSize = 14, TextColor3 = C.soft, Position = UDim2.fromOffset(14, 42), Size = UDim2.fromOffset(80, 18) })
+	local bagText = make("TextLabel", now, { TextSize = 14, TextColor3 = C.soft, Position = UDim2.new(0.5, 0, 0, 42), Size = UDim2.new(0.5, -14, 0, 18), TextXAlignment = Enum.TextXAlignment.Right })
+	local bagBar = box(box(now, C.raised, 3, { Position = UDim2.fromOffset(14, 66), Size = UDim2.new(1, -28, 0, 6) }), C.accent, 3, { Size = UDim2.fromScale(0, 1) })
+
+	-- The quests this is for, with the task and how far along it is
+	local workCard, workRows = card(pages.Status, 2), {}
+	make("UIPadding", make("TextLabel", workCard, { Text = "Working on", TextSize = 14, TextColor3 = C.soft, Size = UDim2.new(1, 0, 0, 26), LayoutOrder = 0 }), { PaddingLeft = UDim.new(0, 14) })
+	local function refreshWork(list)
+		workCard.Visible = #list > 0
+		local live = {}
+		for i, w in ipairs(list) do
+			local row = workRows[w.quest.name]
+			live[w.quest.name] = true
+			if not row then
+				local f = make("Frame", workCard, { Size = UDim2.new(1, 0, 0, 54) })
+				bearFace(f, tostring(w.quest.npc))
+				row = {
+					frame = f,
+					title = make("TextLabel", f, { FontFace = MEDIUM, Position = UDim2.fromOffset(58, 8), Size = UDim2.new(1, -72, 0, 19) }),
+					note = make("TextLabel", f, { TextSize = 14, TextColor3 = C.soft, Position = UDim2.fromOffset(58, 28), Size = UDim2.new(1, -184, 0, 17) }),
+					progress = make("TextLabel", f, { TextSize = 14, TextColor3 = C.soft, Position = UDim2.new(1, -124, 0, 28), Size = UDim2.fromOffset(110, 17), TextXAlignment = Enum.TextXAlignment.Right }),
+				}
+				workRows[w.quest.name] = row
+			end
+			row.frame.LayoutOrder, row.title.Text, row.note.Text, row.progress.Text = i, w.quest.title, w.text, w.progress
+		end
+		for name, row in pairs(workRows) do
+			if not live[name] then row.frame:Destroy() workRows[name] = nil end
+		end
+	end
 
 	local BIG = {
 		{ "Honey made", function() return short(S.honey) end },
 		{ "Per hour", function() return S.active > 60 and short(S.honey / S.active * 3600) or "..." end },
 		{ "Running for", function() return ("%d:%02d:%02d"):format(S.active // 3600, S.active % 3600 // 60, S.active % 60) end },
 	}
-	local bigCard = make("Frame", card(pages.Status, 2), { Size = UDim2.new(1, 0, 0, 62) })
+	local bigCard = make("Frame", card(pages.Status, 3), { Size = UDim2.new(1, 0, 0, 62) })
 	for i, stat in ipairs(BIG) do
 		stat.label = make("TextLabel", bigCard, { FontFace = SEMI, TextSize = 20, Position = UDim2.new((i - 1) / 3, 14, 0, 9), Size = UDim2.new(1 / 3, -18, 0, 24) })
 		make("TextLabel", bigCard, { Text = stat[1], TextSize = 14, TextColor3 = C.soft, Position = UDim2.new((i - 1) / 3, 14, 0, 34), Size = UDim2.new(1 / 3, -18, 0, 18) })
@@ -2046,7 +2122,9 @@ local function buildMenu()
 		{ "Trips to the hive", function() return S.trips end },
 	}
 	function S.summary()
-		local lines = { "**Now:** " .. S.status }
+		local lines, titles = { "**Now:** " .. S.status }, {}
+		for _, w in ipairs(working()) do table.insert(titles, w.quest.title) end
+		if #titles > 0 then table.insert(lines, "**Working on:** " .. table.concat(titles, ", ")) end
 		for _, list in ipairs({ BIG, STATS }) do
 			for _, stat in ipairs(list) do
 				local v = stat[2]()
@@ -2055,51 +2133,36 @@ local function buildMenu()
 		end
 		return table.concat(lines, "\n")
 	end
-	local statCard = card(pages.Status, 3)
+	local statCard = card(pages.Status, 4)
 	for i, stat in ipairs(STATS) do
 		stat.row = make("Frame", statCard, { Size = UDim2.new(1, 0, 0, 32), LayoutOrder = i })
 		make("TextLabel", stat.row, { Text = stat[1], TextColor3 = C.soft, Position = UDim2.fromOffset(14, 0), Size = UDim2.new(0.5, -14, 1, 0) })
 		stat.label = make("TextLabel", stat.row, { FontFace = MEDIUM, Position = UDim2.new(0.5, 0, 0, 0), Size = UDim2.new(0.5, -14, 1, 0), TextXAlignment = Enum.TextXAlignment.Right })
 	end
 
-	local keyHint = make("TextLabel", pages.Status, { TextSize = 14, TextColor3 = C.faint, Size = UDim2.new(1, -12, 0, 20), LayoutOrder = 4 })
+	local keyHint = make("TextLabel", pages.Status, { TextSize = 14, TextColor3 = C.faint, Size = UDim2.new(1, -12, 0, 20), LayoutOrder = 5 })
 
 	-- Quests page: rows like Roster's account list, the switch includes or ignores a quest
 	local questCard, questRows = card(pages.Quests, 1), {}
 
-
-	-- "Collect 1,000,000 Pollen from the Clover Field." -> "1M Pollen from the Clover Field"
-	local function brief(text)
-		text = text:gsub("%d[%d,]*", function(n)
-			local v = tonumber((n:gsub(",", "")))
-			return v and v >= 10000 and short(v) or n
-		end)
-		return (text:gsub("^Collect (%d)", "%1"):gsub("%.$", ""))
-	end
 	function refreshQuests()
-		local live = {}
+		local live, busy = {}, {}
+		for _, w in ipairs(working()) do busy[w.quest.name] = w.text end
 		for order, q in ipairs(S.quests) do
 			live[q.name] = true
 			local row = questRows[q.name]
 			if not row then
 				local b = round(make("TextButton", questCard, { Size = UDim2.new(1, 0, 0, 54), Text = "" }), 12)
 				hoverable(b)
-				local who = tostring(q.npc)
-				local face = box(b, Color3.fromHex("3A3A3A"), 17, { Size = UDim2.fromOffset(34, 34), Position = UDim2.fromOffset(12, 10) })
-				local ok, bear = pcall(function() return require(RS.Gui.QuestMenu.NPCIcons).Make(who) end)
-				if ok and bear then
-					bear.AnchorPoint, bear.Position, bear.Size = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5), UDim2.fromOffset(30, 30)
-					bear.BackgroundTransparency, bear.Parent = 1, face
-				else
-					make("TextLabel", face, { Text = who:sub(1, 1), FontFace = SEMI, Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center })
-				end
+				local face = bearFace(b, tostring(q.npc))
 				row = {
 					button = b, face = face, set = switch(b),
+					dot = box(face, C.good, 5, { Size = UDim2.fromOffset(10, 10), Position = UDim2.new(1, -9, 1, -9), ZIndex = 5 }),
 					title = make("TextLabel", b, { FontFace = MEDIUM, Position = UDim2.fromOffset(58, 8), Size = UDim2.new(1, -176, 0, 19) }),
 					note = make("TextLabel", b, { TextSize = 14, TextColor3 = C.soft, Position = UDim2.fromOffset(58, 28), Size = UDim2.new(1, -176, 0, 17) }),
 					state = make("TextLabel", b, { TextSize = 14, TextColor3 = C.soft, Position = UDim2.new(1, -116, 0, 0), Size = UDim2.new(0, 52, 1, 0), TextXAlignment = Enum.TextXAlignment.Right }),
 				}
-
+				outline(row.dot, C.panel, 0, 2)
 				questRows[q.name] = row
 				b.MouseButton1Click:Connect(function()
 					cfg.off[q.name] = not cfg.off[q.name] and true or nil
@@ -2113,7 +2176,8 @@ local function buildMenu()
 			row.title.Text = q.title
 			row.title.TextColor3 = off and C.faint or C.ink
 			row.face.BackgroundTransparency = off and 0.6 or 0
-			row.note.Text = q.done and (why or "Turn in to " .. tostring(q.npc)) or brief(q.nextTask or "")
+			row.note.Text = q.done and (why or "Turn in to " .. tostring(q.npc)) or busy[q.name] or brief(q.nextTask or "")
+			row.dot.Visible = busy[q.name] ~= nil
 			row.state.Text = off and "Off" or q.done and (why and "Stuck" or "Ready") or math.floor(q.pct * 100) .. "%"
 			row.state.TextColor3 = not off and q.done and (why and C.attention or C.good) or C.soft
 			row.set(not off)
@@ -2467,7 +2531,7 @@ local function buildMenu()
 		C.accent = Color3.fromHex(cfg.accent)
 		winScale.Scale, pillScale.Scale = scale * cfg.size / 100, scale * cfg.size / 100
 		for _, g in ipairs(glass) do g.BackgroundTransparency = cfg.glass / 100 end
-		runBtn.BackgroundColor3, bagBar.BackgroundColor3 = C.accent, C.accent
+		runBtn.BackgroundColor3, bagBar.BackgroundColor3, pillBar.BackgroundColor3 = C.accent, C.accent, C.accent
 		for _, seg in ipairs(segments) do seg.Color = Color3.fromHex(cfg.lineColor) end
 		for _, f in ipairs(settingRefresh) do f() end
 		refreshQuests()
@@ -2621,12 +2685,14 @@ local function buildMenu()
 		pillDot.BackgroundColor3 = nowDot.BackgroundColor3
 		runBtn.Text = S.running and "Stop" or "Start"
 		statusText.Text = S.status:sub(1, 1):upper() .. S.status:sub(2)
-		planText.Text = S.plan.only and "Finishing " .. S.plan.only
-			or S.plan.field and S.plan.field .. " helps " .. S.plan.helps .. (S.plan.helps == 1 and " task" or " tasks") or "Choosing what to do"
 		bagText.Text = short(pollen()) .. " / " .. short(capacity())
 		pillText.Text = statusText.Text
-		pillNote.Text = S.running and "Bag " .. math.floor(pollen() / math.max(1, capacity()) * 100) .. "%, " .. short(S.honey) .. " honey made" or "Click to open"
+		local list = working()
+		refreshWork(list)
+		pillNote.Text = #list > 0 and "For " .. list[1].quest.title .. (#list > 1 and " +" .. #list - 1 or "")
+			or S.running and short(S.honey) .. " honey made" or "Click to open"
 		bagBar.Size = UDim2.fromScale(math.clamp(pollen() / math.max(1, capacity()), 0, 1), 1)
+		pillBar.Size = bagBar.Size
 		for _, stat in ipairs(BIG) do stat.label.Text = stat[2]() end
 		local any = false
 		for _, stat in ipairs(STATS) do
